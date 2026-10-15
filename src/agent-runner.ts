@@ -373,14 +373,17 @@ export function getDefaultMaxContextLength(): number | undefined { return defaul
 export function setDefaultMaxContextLength(n: number | undefined): void { defaultMaxContextLength = normalizeMaxContextLength(n); }
 
 /**
- * The context-length cap a run will actually enforce: an explicit value if
- * the caller supplied one, else the project default. `undefined` = unlimited.
+ * The context-length cap a run of `type` will actually enforce: an explicit
+ * value if the caller supplied one, else the agent's own frontmatter
+ * `max_context_length`, else the project default. `undefined` = unlimited.
  *
  * Enforced at `turn_end` boundaries from the session's own context-length
- * estimate, mirroring the way `max_turns` is enforced from the turn count.
+ * estimate, mirroring the way `max_turns` is enforced from the turn count —
+ * including reading the agent's own default, so a spawn path that offers no
+ * explicit value still honours its frontmatter.
  */
-export function resolveEffectiveMaxContextLength(explicit?: number): number | undefined {
-  return normalizeMaxContextLength(explicit ?? defaultMaxContextLength);
+export function resolveEffectiveMaxContextLength(type: string, explicit?: number): number | undefined {
+  return normalizeMaxContextLength(explicit ?? getAgentConfig(type)?.maxContextLength ?? defaultMaxContextLength);
 }
 
 /** Additional tokens allowed past the soft context limit before hard abort. */
@@ -1096,7 +1099,7 @@ export async function runAgent(
   // and the owning limit's grace window is what hard-aborts.
   let turnCount = 0;
   const maxTurns = resolveEffectiveMaxTurns(type, options.maxTurns);
-  const maxContextLength = resolveEffectiveMaxContextLength(options.maxContextLength);
+  const maxContextLength = resolveEffectiveMaxContextLength(type, options.maxContextLength);
   let softLimitReached = false;
   let contextLimitReached = false;
   let aborted = false;

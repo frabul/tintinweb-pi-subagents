@@ -140,6 +140,40 @@ describe("ConversationViewer invocation line", () => {
   });
 });
 
+describe("ConversationViewer context cap display", () => {
+  function renderWith(record: Partial<AgentRecord>, activity: any): string {
+    const viewer = new ConversationViewer(
+      mockTui(30, 200),
+      mockSession([{ role: "user", content: "hi" }]),
+      mockRecord({ lifetimeUsage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0 }, ...record }),
+      activity,
+      { fg: (_c: string, t: string) => t, bold: (t: string) => t } as any,
+      vi.fn(),
+    );
+    return viewer.render(200).join("\n");
+  }
+
+  const activityWith = (contextWindow: number) => ({
+    activeTools: new Map(),
+    toolUses: 0,
+    tokens: "49.3k",
+    responseText: "",
+    session: { getSessionStats: () => ({ tokens: {}, contextUsage: { tokens: 49_300, contextWindow } }) },
+  });
+
+  it("shows the project default cap rather than a larger native window", () => {
+    const out = renderWith({}, activityWith(1_000_000));
+    expect(out).toContain("📜49.3k<125k");
+    expect(out).not.toContain("1M");
+  });
+
+  it("uses an explicit invocation cap over a larger native window", () => {
+    const out = renderWith({ invocation: { maxContextLength: 100_000 } as any }, activityWith(256_000));
+    expect(out).toContain("📜49.3k<100k");
+    expect(out).not.toContain("256k");
+  });
+});
+
 describe("ConversationViewer cost display", () => {
   /** The header line, with a cost of `cost` on the record and showCost `on`. */
   function header(on: boolean, cost: number): string {

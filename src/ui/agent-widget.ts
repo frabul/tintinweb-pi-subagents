@@ -8,6 +8,7 @@
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { renderAgentName } from "../agent-color.js";
 import { type AgentManager, isTopLevelAgent } from "../agent-manager.js";
+import { getDefaultMaxContextLength } from "../agent-runner.js";
 import { getConfig } from "../agent-types.js";
 import type { AgentInvocation, SubagentType, WidgetMode } from "../types.js";
 import { getLifetimeCost, getLifetimeTotal, getSessionContextLength, getSessionContextWindow, type LifetimeUsage, type SessionLike } from "../usage.js";
@@ -463,11 +464,16 @@ export class AgentWidget {
       // runs and the record once it stops made the figure jump at completion.
       const tokens = getLifetimeTotal(a.lifetimeUsage);
       const contextTokens = getSessionContextLength(bg?.session);
-      // The cap that actually bounds the run is the configured max-context-length
-      // (explicit value or the project default) — not the model's native window.
-      // Mirrors the turns display (↻N≤max), which shows the configured max_turns
-      // cap. Falls back to the native window when the record carries no cap.
-      const contextLimit = a.invocation?.maxContextLength ?? getSessionContextWindow(bg?.session);
+      // The bound that actually stops the run is the smaller of the configured
+      // max-context-length (explicit value, else the project default) and the
+      // model's native window — never the window alone when a tighter cap is in
+      // force. Mirrors the turns display (↻N≤max), which shows the configured
+      // max_turns cap rather than an inherent maximum.
+      const configuredLimit = a.invocation?.maxContextLength ?? getDefaultMaxContextLength();
+      const windowLimit = getSessionContextWindow(bg?.session);
+      const contextLimit = configuredLimit != null && windowLimit != null
+        ? Math.min(configuredLimit, windowLimit)
+        : (configuredLimit ?? windowLimit ?? null);
       const tokenText = tokens > 0 ? formatSessionTokens(tokens, contextTokens || null, theme, a.compactionCount, contextLimit) : "";
 
       // Split the header so the model + thinking level close line 1 and the live

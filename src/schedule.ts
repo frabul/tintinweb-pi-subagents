@@ -19,7 +19,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Cron } from "croner";
 import { nanoid } from "nanoid";
 import type { AgentManager } from "./agent-manager.js";
-import { getDefaultMaxContextLength, normalizeMaxContextLength, normalizeMaxTurns } from "./agent-runner.js";
+import { normalizeMaxContextLength, normalizeMaxTurns, resolveEffectiveMaxContextLength } from "./agent-runner.js";
 import { resolveSpawnType } from "./agent-types.js";
 import { resolveModel } from "./model-resolver.js";
 import type { ScheduleStore } from "./schedule-store.js";
@@ -256,7 +256,7 @@ export class SubagentScheduler {
         bypassQueue: true,
         model: resolvedModel,
         maxTurns: job.max_turns,
-        maxContextLength: normalizeMaxContextLength(job.max_context_length ?? getDefaultMaxContextLength()),
+        maxContextLength: resolveEffectiveMaxContextLength(dispatch.type, job.max_context_length),
         isolated: job.isolated,
         thinkingLevel: job.thinking,
         isolation: job.isolation,

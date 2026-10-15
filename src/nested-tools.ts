@@ -53,6 +53,7 @@ interface NestedSpawnOptions {
   description: string;
   model?: Model<any>;
   maxTurns?: number;
+  maxContextLength?: number;
   isolated?: boolean;
   inheritContext?: boolean;
   thinkingLevel?: ThinkingLevel;
@@ -242,6 +243,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         description: params.description,
         model,
         maxTurns: invocation.maxTurns,
+        maxContextLength: invocation.maxContextLength,
         isolated: invocation.isolated,
         inheritContext: invocation.inheritContext,
         thinkingLevel: invocation.thinking,
@@ -250,6 +252,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         invocation: {
           thinking: invocation.thinking,
           maxTurns: invocation.maxTurns,
+          maxContextLength: invocation.maxContextLength,
           isolated: invocation.isolated,
           inheritContext: invocation.inheritContext,
           runInBackground: invocation.runInBackground,

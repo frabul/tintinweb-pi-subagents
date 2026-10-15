@@ -1551,7 +1551,7 @@ Notes:
       if (custom) return custom;
       console.warn('[pi-subagents] toolDescriptionMode is "custom" but no agent-tool-description.md found — using "full"');
     }
-    return compactAgentToolDescription;;
+    return compactAgentToolDescription;
   })();
 
   // Held rather than registered inline: the mention clone reuses this exact
@@ -1883,7 +1883,7 @@ Notes:
         // Normalize so `0` (unlimited) doesn't surface as a misleading "max turns: 0".
         maxTurns: normalizeMaxTurns(resolvedConfig.maxTurns),
         // Same explicit-only policy — the 125k default is not snapped into the
-        // snapshot, so a run that inherited it renders no misleading cap.
+        // snapshot; the running row computes its effective bound at render time.
         maxContextLength: normalizeMaxContextLength(resolvedConfig.maxContextLength),
         isolated,
         inheritContext,

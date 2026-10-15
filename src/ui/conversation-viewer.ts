@@ -8,6 +8,7 @@
 import { type AgentSession, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { type Component, Input, Markdown, type MarkdownOptions, type MarkdownTheme, matchesKey, type TUI, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { renderAgentName } from "../agent-color.js";
+import { getDefaultMaxContextLength } from "../agent-runner.js";
 import { extractText } from "../context.js";
 import type { AgentRecord, ViewerMarkdownMode } from "../types.js";
 import { getLifetimeCost, getLifetimeTotal, getSessionContextLength, getSessionContextWindow } from "../usage.js";
@@ -303,10 +304,14 @@ export class ConversationViewer implements Component {
     if (tokens > 0) {
       const contextTokens = getSessionContextLength(this.activity?.session);
       const contextWindow = getSessionContextWindow(this.activity?.session);
-      // The cap that bounds the run is the configured max-context-length
-      // (explicit value or the project default), not the model's native window.
-      // Falls back to the native window when the record carries no cap.
-      const contextLimit = this.record.invocation?.maxContextLength ?? contextWindow;
+      // The bound that stops the run is the smaller of the configured
+      // max-context-length (explicit value, else the project default) and the
+      // model's native window — never the window alone when a tighter cap is in
+      // force.
+      const configuredLimit = this.record.invocation?.maxContextLength ?? getDefaultMaxContextLength();
+      const contextLimit = configuredLimit != null && contextWindow != null
+        ? Math.min(configuredLimit, contextWindow)
+        : (configuredLimit ?? contextWindow);
       headerParts.push(formatSessionTokens(tokens, contextTokens || null, th, this.record.compactionCount, contextLimit));
     }
     const cost = this.showCost ? formatCost(getLifetimeCost(this.record.lifetimeUsage)) : "";

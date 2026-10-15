@@ -187,7 +187,7 @@ describe("AgentWidget", () => {
       .toContain("haiku 4.5 - high (asked max)");
   });
 
-  it("renders context usage against its window limit on a running row", () => {
+  it("caps the limit at the native window when the window is tighter than the default cap", () => {
     const record = makeRecord("bg", { isBackground: true });
     record.lifetimeUsage = { input: 100, output: 50, cacheRead: 0, cacheWrite: 0 };
     const activity = {
@@ -233,6 +233,55 @@ describe("AgentWidget", () => {
     // The configured cap bounds the run, so the limit is 100k, not the native 256k.
     expect(lines).toContain("📜49.3k<100k");
     expect(lines).not.toContain("256k");
+  });
+
+  it("shows the project default cap rather than a larger native window", () => {
+    const record = makeRecord("bg", { isBackground: true });
+    record.lifetimeUsage = { input: 100, output: 50, cacheRead: 0, cacheWrite: 0 };
+    // No explicit cap: the run is still bounded by the 125k project default, so
+    // the row must not advertise the model's native 1M window.
+    const activity = {
+      ...makeActivity(),
+      session: { getSessionStats: () => ({ tokens: {}, contextUsage: { tokens: 49_300, contextWindow: 1_000_000 } }) },
+    };
+    const manager = { listAgents: () => [record] };
+    const widget = new AgentWidget(
+      manager as any,
+      new Map([["bg", activity]]),
+      () => "background",
+      () => false,
+      () => true,
+    );
+    let factory: any;
+    widget.setUICtx({ setStatus: () => {}, setWidget: (_key, content) => { factory = content; } });
+    widget.update();
+    const lines = factory({ terminal: { columns: 120 }, requestRender: () => {} }, theme).render().join("\n");
+    expect(lines).toContain("📜49.3k<125k");
+    expect(lines).not.toContain("1M");
+  });
+
+  it("clamps an explicit cap above the native window down to the window", () => {
+    const record = makeRecord("bg", { isBackground: true });
+    record.lifetimeUsage = { input: 100, output: 50, cacheRead: 0, cacheWrite: 0 };
+    record.invocation = { ...record.invocation, maxContextLength: 1_000_000 };
+    const activity = {
+      ...makeActivity(),
+      session: { getSessionStats: () => ({ tokens: {}, contextUsage: { tokens: 49_300, contextWindow: 256_000 } }) },
+    };
+    const manager = { listAgents: () => [record] };
+    const widget = new AgentWidget(
+      manager as any,
+      new Map([["bg", activity]]),
+      () => "background",
+      () => false,
+      () => true,
+    );
+    let factory: any;
+    widget.setUICtx({ setStatus: () => {}, setWidget: (_key, content) => { factory = content; } });
+    widget.update();
+    const lines = factory({ terminal: { columns: 120 }, requestRender: () => {} }, theme).render().join("\n");
+    expect(lines).toContain("📜49.3k<256k");
+    expect(lines).not.toContain("1M");
   });
 
   // Queued agents stay a one-line count. A fan-out of ten would otherwise eat

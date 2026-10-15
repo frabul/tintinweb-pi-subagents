@@ -71,9 +71,9 @@ export function resolveAgentInvocationConfig(
     modelFromParams: rawModel != null,
     thinking: (rawThinking ?? agentConfig?.thinking) as ThinkingLevel | undefined,
     maxTurns: params.max_turns ?? agentConfig?.maxTurns,
-    // Per-call only — there is no frontmatter `max_context_length` field, so
-    // the parameter is the sole source (the project default applies later).
-    maxContextLength: params.max_context_length,
+    // Caller parameter first, then the agent file's frontmatter, mirroring
+    // max_turns — the project default applies later when neither is set.
+    maxContextLength: params.max_context_length ?? agentConfig?.maxContextLength,
     inheritContext: rawInheritContext ?? agentConfig?.inheritContext ?? false,
     // Retain the resolved field for invocation snapshots and older callers,
     // but never allow configuration or legacy options to select inline work.

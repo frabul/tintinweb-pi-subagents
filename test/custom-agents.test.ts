@@ -108,6 +108,7 @@ tools: read, grep, find
 model: anthropic/claude-opus-4-6
 thinking: high
 max_turns: 30
+max_context_length: 250000
 persist_session: true
 output_transcript: false
 session_dir: .seams/pi-sessions/seam-plan-reviewer
@@ -130,6 +131,7 @@ You are a security auditor.`);
     expect(agent.model).toBe("anthropic/claude-opus-4-6");
     expect(agent.thinking).toBe("high");
     expect(agent.maxTurns).toBe(30);
+    expect(agent.maxContextLength).toBe(250000);
     expect(agent.persistSession).toBe(true);
     expect(agent.outputTranscript).toBe(false);
     expect(agent.sessionDir).toBe(".seams/pi-sessions/seam-plan-reviewer");
@@ -160,6 +162,7 @@ Just a prompt.`);
     expect(agent.model).toBeUndefined();
     expect(agent.thinking).toBeUndefined();
     expect(agent.maxTurns).toBeUndefined();
+    expect(agent.maxContextLength).toBeUndefined();
     expect(agent.persistSession).toBeUndefined();
     expect(agent.outputTranscript).toBeUndefined();
     expect(agent.sessionDir).toBeUndefined();
@@ -445,6 +448,28 @@ Negative turns.`);
 
     const result = loadCustomAgents(tmpDir);
     expect(result.get("negturns")!.maxTurns).toBeUndefined();
+  });
+
+  it("accepts max_context_length: 0 as unlimited", () => {
+    writeAgent("unlimitedctx", `---
+max_context_length: 0
+---
+
+Unlimited context.`);
+
+    const result = loadCustomAgents(tmpDir);
+    expect(result.get("unlimitedctx")!.maxContextLength).toBe(0);
+  });
+
+  it("rejects negative max_context_length", () => {
+    writeAgent("negctx", `---
+max_context_length: -5
+---
+
+Negative context.`);
+
+    const result = loadCustomAgents(tmpDir);
+    expect(result.get("negctx")!.maxContextLength).toBeUndefined();
   });
 
   it("handles prompt_mode: append", () => {

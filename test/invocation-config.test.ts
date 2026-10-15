@@ -100,6 +100,24 @@ describe("resolveAgentInvocationConfig", () => {
     expect(resolved.isolation).toBe("worktree");
   });
 
+  it("resolves max_context_length from the caller param, then agent frontmatter", () => {
+    // Mirrors max_turns: an explicit call wins, the agent file's frontmatter is
+    // the fallback, and with neither the project default applies at spawn time.
+    // The widget renders this snapshot, so a frontmatter value that never
+    // reached here also left the row showing the model's native window instead.
+    const fromConfig = resolveAgentInvocationConfig(makeConfig({ maxContextLength: 250_000 }), {});
+    expect(fromConfig.maxContextLength).toBe(250_000);
+
+    const fromParams = resolveAgentInvocationConfig(
+      makeConfig({ maxContextLength: 250_000 }),
+      { max_context_length: 50_000 },
+    );
+    expect(fromParams.maxContextLength).toBe(50_000);
+
+    const unset = resolveAgentInvocationConfig(makeConfig(), {});
+    expect(unset.maxContextLength).toBeUndefined();
+  });
+
   it("lets caller params fill fields the agent config leaves unspecified", () => {
     const resolved = resolveAgentInvocationConfig(
       makeConfig({
