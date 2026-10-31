@@ -21,7 +21,7 @@ scheduling is enabled (the default).
 - For broad codebase exploration or research, spawn an agent with an appropriate subagent_type (e.g. Explore). Otherwise use direct tools (read, grep, find) when the target is already known.
 - Get an agent's full result with get_subagent_result (its ID or handle) — it reports the agent's status and full result; the completion notification carries only a preview. Do not use it to poll — you will be notified when the agent completes.
 - Address a running agent by its handle — the `name` you gave the Agent call, or its type: `@name` at the chat prompt routes to it, and steer_subagent takes the handle directly.
-- Use resume to continue the conversation with an agent that completed its task. A new (non-resume) Agent call starts a fresh agent with no memory of prior runs — the prompt must be self-contained.
+- Use resume to continue the conversation with an agent that completed its task, or one that was already cleaned up (its session is reopened from disk when it was persisted). A new (non-resume) Agent call starts a fresh agent with no memory of prior runs — the prompt must be self-contained.
 - Use inherit_context if the agent needs the parent conversation history.
 - Use `schedule` only when the user explicitly asked for scheduled / recurring / delayed execution (e.g. "every Monday", "in an hour"). Don't auto-schedule from vague intent like "monitor X" — run once now or ask.
 - Split complex tasks into simpler subtasks to assign to multiple agents. Example: if a task involves implementation then testing, assign one agent to implementation and another to testing.

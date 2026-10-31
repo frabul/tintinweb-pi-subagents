@@ -763,6 +763,49 @@ export default function (pi: ExtensionAPI) {
     return resolved?.kind === "live" ? resolved.record : undefined;
   };
 
+  /**
+   * Reopen an evicted agent's conversation from the session file its tombstone
+   * remembers. Shared by the `@handle` prompt dispatcher and the Agent tool's
+   * `resume`, which differ only in how they report the outcome.
+   *
+   * The type is re-resolved from the agent's own definition, never from a
+   * caller's `subagent_type`: reopening a conversation under a different
+   * agent's prompt and tools is not continuing it, and the new record would
+   * re-tombstone under the substitute, so the name would never come back.
+   */
+  const resumeTombstone = (
+    ctxRef: ExtensionContext,
+    entry: AgentTombstone,
+    prompt: string,
+  ): { kind: "resumed"; id: string } | { kind: "missing" } | { kind: "unavailable" } => {
+    // Checked here rather than left to SessionManager.open: that runs inside
+    // runAgent, whose rejection lands on the record as an agent error instead
+    // of a refusal the caller can act on. A `/new` in another pi window or a
+    // manual delete makes the conversation unrecoverable, so drop the entry —
+    // a row that can only ever fail is worse than none.
+    if (!existsSync(entry.sessionFile)) {
+      manager.dropTombstone(entry.handle);
+      return { kind: "missing" };
+    }
+    // The Agent tool deliberately falls back to general-purpose for a type it
+    // cannot resolve (#183), which covers a deleted file AND a merely disabled
+    // one. A resume must not inherit that: the tombstone stays, so re-enabling
+    // the agent makes the name work again.
+    reloadCustomAgents();
+    const dispatch = resolveSpawnType(entry.type);
+    if (!dispatch.ok || dispatch.fellBackFrom !== undefined) return { kind: "unavailable" };
+    // spawnResolved, not spawnTopLevel: the latter strips `resumeSessionFile`
+    // and `reclaim` as untrusted. This path is the exception — both come from a
+    // tombstone this extension wrote.
+    const id = spawnResolved(pi, ctxRef, dispatch.type, prompt, {
+      description: entry.description,
+      reclaim: { handle: entry.handle, alias: entry.alias },
+      resumeSessionFile: entry.sessionFile,
+      isBackground: true,
+    });
+    return { kind: "resumed", id };
+  };
+
   const registryEntry = {
     waitForAll: () => manager.waitForAll(),
     hasRunning: () => manager.hasRunning(),
@@ -985,46 +1028,23 @@ export default function (pi: ExtensionAPI) {
       const entry = resolved.entry;
       const target = `@${entry.alias ?? entry.handle}`;
 
-      // Checked here rather than left to SessionManager.open: that runs inside
-      // runAgent, whose rejection lands on the record as an agent error, not in
-      // the catch below. A `/new` in another pi window or a manual delete makes
-      // the conversation unrecoverable (Claude Code's `not_reachable`), so drop
-      // the entry — a row that can only ever fail is worse than none — and say
-      // so rather than quietly sending this message to an unrelated agent.
-      if (!existsSync(entry.sessionFile)) {
-        manager.dropTombstone(entry.handle);
-        ctx.ui.notify(`Could not resume ${target} — its session is gone.`, "warning");
-        return { action: "handled" };
-      }
-
-      // The Agent tool deliberately falls back to general-purpose for a type it
-      // cannot resolve (#183), which covers a deleted file AND a merely
-      // disabled one. A resume must not inherit that: reopening this
-      // conversation under a different agent's prompt and tools is not
-      // continuing it, and the new record would re-tombstone under the
-      // substitute, so the handle would never find its way back.
-      reloadCustomAgents();
-      const dispatch = resolveSpawnType(entry.type);
-      if (!dispatch.ok || dispatch.fellBackFrom !== undefined) {
-        // The tombstone stays: re-enabling the agent makes the handle work
-        // again, which a drop would foreclose.
-        ctx.ui.notify(`Could not resume ${target} — the ${entry.type} agent is no longer available.`, "warning");
-        return { action: "handled" };
-      }
-
       try {
-        // spawnResolved, not spawnTopLevel: the latter strips
-        // `resumeSessionFile` and `reclaim` as untrusted. This path is the
-        // exception — both come from a tombstone this extension wrote.
-        const id = spawnResolved(pi, ctx, dispatch.type, mention.message, {
-          description: entry.description,
-          reclaim: { handle: entry.handle, alias: entry.alias },
-          resumeSessionFile: entry.sessionFile,
-          isBackground: true,
-        });
-        // The agent may still be starting — wait, so a startup failure lands in
-        // the catch below instead of being announced as a resume.
-        await manager.awaitStartup(id);
+        // The spawn can throw before it returns an id (an unusable cwd), and
+        // nothing else here would report that. Everything after it is awaited,
+        // so a startup failure lands in this same catch rather than being
+        // announced as a resume.
+        const resumed = resumeTombstone(ctx, entry, mention.message);
+        // Say why it could not reopen rather than quietly sending this message
+        // to an unrelated agent.
+        if (resumed.kind === "missing") {
+          ctx.ui.notify(`Could not resume ${target} — its session is gone.`, "warning");
+          return { action: "handled" };
+        }
+        if (resumed.kind === "unavailable") {
+          ctx.ui.notify(`Could not resume ${target} — the ${entry.type} agent is no longer available.`, "warning");
+          return { action: "handled" };
+        }
+        await manager.awaitStartup(resumed.id);
         // The tombstone deliberately stays. `resolveMention` prefers the live
         // record holding these same names, so it cannot shadow the resume — and
         // if this run dies before establishing its own session, the original
@@ -1568,7 +1588,7 @@ Notes:
       "Wait for completion before relying on its findings.",
       "Skip subagents when the main context already has enough evidence.",
       "Get an agent's full result with get_subagent_result (its ID or handle) — it reports the agent's status and full result; the completion notification carries only a preview. Do not use it to poll — you will be notified when the agent completes",
-      "Use `resume` to continue the conversation with an agent that has terminated. A new (non-resume) Agent call starts a fresh agent with no memory of prior runs — the prompt must be self-contained",
+      "Use `resume` to continue the conversation with an agent that has terminated — or one that was already cleaned up, whose session is reopened from disk when it was persisted. A new (non-resume) Agent call starts a fresh agent with no memory of prior runs — the prompt must be self-contained",
       "Use `steer_subagent` to message a running agent. It can be used to provide additional instructions or steer it in mid-run.",
     ],
     parameters: Type.Object({
@@ -1612,7 +1632,7 @@ Notes:
       ),
       resume: Type.Optional(
         Type.String({
-          description: "Optional agent ID to resume from. Continues from previous context and notifies you on completion. An agent can only be resumed once its current run has finished — use steer_subagent to reach one mid-run.",
+          description: "Optional agent ID or handle to resume from. Continues from previous context and notifies you on completion. An agent can only be resumed once its current run has finished — use steer_subagent to reach one mid-run. A cleaned-up agent is reopened from its persisted session when one was kept (rememberAgents).",
         }),
       ),
       isolated: Type.Optional(
@@ -1982,12 +2002,99 @@ Notes:
       // Resume existing agent. Resumes are detached like fresh spawns and notify
       // the parent when the resumed turn completes.
       if (params.resume) {
-        const existing = manager.getRecord(params.resume);
-        if (!existing || !isTopLevelAgent(existing)) {
-          return textResult(`Agent not found: "${params.resume}". It may have been cleaned up.`);
+        const ref = params.resume;
+        // An id OR a handle, like every other argument that names a subagent —
+        // the model should not have to know which spelling it is holding.
+        let existing = resolveAgentRef(ref);
+        if (existing && !isTopLevelAgent(existing)) existing = undefined;
+        // Evicted (the 10-minute sweep, or a session boundary): the record is
+        // gone but the conversation may still be on disk. `@handle` has always
+        // reopened it that way, so `resume` has to reach it too — otherwise a
+        // long conversation becomes unresumable the moment it is cleaned up.
+        let evicted: AgentTombstone | undefined;
+        if (!existing) {
+          const resolved = manager.resolveMention(ref);
+          if (resolved?.kind === "tombstone") {
+            // A stale id for a conversation that was already reopened: a live
+            // record holds the tombstone's names now. Resume THAT record —
+            // reopening the same session file a second time would fork the
+            // conversation and put two sessions on one file.
+            const reopened = manager.resolveMention(resolved.entry.handle);
+            if (reopened?.kind === "live") existing = reopened.record;
+            else evicted = resolved.entry;
+          }
+        }
+        if (!existing && evicted) {
+          // No model/thinking/max_turns forwarded, deliberately: the reopened
+          // session already carries the first two, and the turn budget belongs
+          // to the agent's OWN re-resolved definition — `subagent_type` on this
+          // call was required by the schema but is ignored for a resume, so its
+          // frontmatter must not size a conversation it never ran. No `.output`
+          // transcript either: a new record id would open a new file that the
+          // prior run's turns are not in; that is mention-resume's behaviour
+          // too, and the result simply omits the path.
+          const resumed = resumeTombstone(ctx, evicted, params.prompt as string);
+          if (resumed.kind === "missing") {
+            return textResult(
+              `Agent "${ref}" cannot be resumed — its session file is gone, so the conversation can no longer be reopened.`,
+            );
+          }
+          if (resumed.kind === "unavailable") {
+            return textResult(
+              `Agent "${ref}" cannot be resumed — the ${evicted.type} agent is no longer available. Re-enable it and try again.`,
+            );
+          }
+          try {
+            await manager.awaitStartup(resumed.id);
+          } catch (err) {
+            return textResult(`Failed to resume agent "${ref}": ${err instanceof Error ? err.message : String(err)}`);
+          }
+          const resumedRecord = manager.getRecord(resumed.id);
+          if (!resumedRecord) return textResult(`Failed to resume agent "${ref}".`);
+          // A resumed conversation is a background run like any other: correlate
+          // its completion with THIS tool call and join it to the caller's
+          // batch, exactly as a live resume does.
+          resumedRecord.toolCallId = toolCallId;
+          const joinMode = resolveJoinMode(defaultJoinMode);
+          if (joinMode) {
+            resumedRecord.joinMode = joinMode;
+            if (joinMode !== "async") {
+              currentBatchAgents.push({ id: resumed.id, joinMode });
+              if (batchFinalizeTimer) clearTimeout(batchFinalizeTimer);
+              batchFinalizeTimer = setTimeout(finalizeBatch, 100);
+            }
+          }
+          pi.events.emit("subagents:created", {
+            id: resumed.id,
+            type: evicted.type,
+            description: evicted.description,
+            isBackground: true,
+          });
+          const isQueued = resumedRecord.status === "queued";
+          return textResult(
+            `Agent ${isQueued ? "queued" : "resumed"} in background.\n` +
+            `Agent ID: ${resumed.id}\n` +
+            `Type: ${evicted.type}\n` +
+            (isQueued ? `Position: queued (max ${manager.getMaxConcurrent()} concurrent)\n` : "") +
+            "\nYou will be notified when this agent completes.\n" +
+            "Use get_subagent_result to retrieve full results, or steer_subagent to send it messages.",
+            {
+              ...detailBaseFor(resumedRecord),
+              toolUses: resumedRecord.toolUses,
+              tokens: "",
+              durationMs: 0,
+              status: "background" as const,
+              agentId: resumed.id,
+            },
+          );
+        }
+        if (!existing) {
+          return textResult(
+            `Agent not found: "${ref}". A cleaned-up agent can only be resumed while its session is still remembered — a /new or a session switch forgets those.`,
+          );
         }
         if (!existing.session) {
-          return textResult(`Agent "${params.resume}" has no active session to resume.`);
+          return textResult(`Agent "${ref}" has no active session to resume.`);
         }
         const id = existing.id;
         // A detached resume hands control back while the record stays
