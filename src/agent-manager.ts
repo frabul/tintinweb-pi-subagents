@@ -7,10 +7,10 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
-import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { accumulateLifetimeStats } from "./lifetime-stats.js";
 import { assignHandle, handleBase } from "./mention.js";
@@ -51,6 +51,75 @@ const DEFAULT_MAX_CONCURRENT = 10;
  * far above the handful anyone keeps in their head.
  */
 const MAX_TOMBSTONES = 100;
+
+/**
+ * The custom session entry this extension appends when an agent settles. pi's
+ * `CustomEntry` exists exactly for this — "persist extension state across
+ * session reloads; on reload, extensions can scan entries for their customType
+ * and reconstruct internal state".
+ */
+export const SUBAGENT_RECORD_ENTRY = "subagents:record";
+
+const AGENT_STATUS_VALUES: ReadonlySet<string> = new Set([
+  "queued", "running", "completed", "steered", "aborted", "stopped", "error",
+]);
+
+function isAgentStatus(value: unknown): value is AgentRecord["status"] {
+  return typeof value === "string" && AGENT_STATUS_VALUES.has(value);
+}
+
+/** Usage as persisted in a record entry, with anything unreadable counted as zero. */
+function readLifetimeUsage(value: unknown): LifetimeUsage {
+  const source = value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
+  const num = (key: string) => {
+    const n = source[key];
+    return typeof n === "number" && Number.isFinite(n) ? n : 0;
+  };
+  return { input: num("input"), output: num("output"), cacheWrite: num("cacheWrite"), cost: num("cost") };
+}
+
+/**
+ * Read one record entry back into a tombstone, or undefined when it is not
+ * something this extension can reopen.
+ *
+ * Deliberately strict: a guessed handle would address the wrong conversation,
+ * and a missing/absent session file leaves nothing to reopen at all — the same
+ * rule `AgentManager.tombstone()` applies to a live record. Entries written
+ * before the handle/sessionFile fields existed therefore stay inert rather than
+ * producing half-usable names, and nested children (no handle) never qualify.
+ */
+function tombstoneFromEntry(entry: SessionEntry): AgentTombstone | undefined {
+  if (entry.type !== "custom" || entry.customType !== SUBAGENT_RECORD_ENTRY) return undefined;
+  const data = entry.data;
+  if (data === null || typeof data !== "object") return undefined;
+  const fields = data as Record<string, unknown>;
+  const { handle, alias, sessionFile, type, description, status, id } = fields;
+  if (typeof handle !== "string" || handle === "") return undefined;
+  if (typeof sessionFile !== "string" || sessionFile === "") return undefined;
+  if (typeof type !== "string" || type === "") return undefined;
+  // Checked here, not left to SessionManager.open: an entry whose file was
+  // deleted can only ever fail, while still holding the handle against the type
+  // that would otherwise start a fresh agent under it.
+  if (!existsSync(sessionFile)) return undefined;
+  const parsedStarted = typeof fields.startedAt === "number"
+    ? fields.startedAt
+    : Date.parse(entry.timestamp);
+  const startedAt = Number.isFinite(parsedStarted) ? parsedStarted : 0;
+  const parsedCompleted = typeof fields.completedAt === "number" ? fields.completedAt : startedAt;
+  return {
+    handle,
+    alias: typeof alias === "string" && alias !== "" ? alias : undefined,
+    id: typeof id === "string" && id !== "" ? id : entry.id,
+    type: type as SubagentType,
+    description: typeof description === "string" ? description : "",
+    sessionFile,
+    startedAt,
+    completedAt: Number.isFinite(parsedCompleted) ? parsedCompleted : startedAt,
+    status: isAgentStatus(status) ? status : "completed",
+    lifetimeUsage: readLifetimeUsage(fields.lifetimeUsage),
+    toolUses: typeof fields.toolUses === "number" && Number.isFinite(fields.toolUses) ? fields.toolUses : 0,
+  };
+}
 
 /**
  * Validate a caller-supplied SpawnOptions.cwd. `undefined`/`null` mean "unset"
@@ -1382,6 +1451,66 @@ export class AgentManager {
     });
     // Bound the memory a long session can accumulate. Oldest first, since the
     // agent someone still wants to reach is the one they used most recently.
+    this.trimTombstones();
+  }
+
+  /**
+   * Rebuild the handle index from the entries a session already carries, so an
+   * evicted agent stays reachable across a reload or `/resume`.
+   *
+   * The tombstones themselves are process state; the conversations they point
+   * at are not. Everything a tombstone needs is in the record entry written
+   * when the agent settled, so the index is rebuilt from the session file rather
+   * than from a second store that would have to be kept in sync.
+   *
+   * The caller passes the ACTIVE BRANCH (`getBranch()`), not every entry: a
+   * record written on a branch the user navigated away from is not part of the
+   * conversation being resumed, so its handle must not come back. A `/new`
+   * session has no entries at all, which is what keeps new sessions clean.
+   *
+   * Entries are append-only, so one handle can appear repeatedly (a re-spawn, or
+   * a resumed agent that was itself evicted); the newest record wins.
+   */
+  restoreTombstones(entries: readonly SessionEntry[]): number {
+    const newest = new Map<string, AgentTombstone>();
+    for (const entry of entries) {
+      const candidate = tombstoneFromEntry(entry);
+      if (!candidate) continue;
+      const previous = newest.get(candidate.handle);
+      if (previous !== undefined && previous.completedAt >= candidate.completedAt) continue;
+      newest.set(candidate.handle, candidate);
+    }
+    if (newest.size === 0) return 0;
+
+    // Handles a live record is holding outrank the file: in this process the
+    // record is newer than anything persisted, and its names cannot be shared.
+    const live = new Set<string>();
+    for (const record of this.agents.values()) {
+      if (record.handle) live.add(record.handle);
+      if (record.alias) live.add(record.alias);
+    }
+
+    // Bound before inserting, newest first: the count reports what was actually
+    // restored, and the map never grows past the cap even briefly.
+    const bounded = [...newest.values()]
+      .sort((a, b) => b.completedAt - a.completedAt)
+      .slice(0, MAX_TOMBSTONES);
+
+    let restored = 0;
+    for (const candidate of bounded) {
+      if (live.has(candidate.handle)) continue;
+      if (candidate.alias && live.has(candidate.alias)) continue;
+      // A tombstone this process already holds is at least as fresh — and may
+      // carry fields the persisted format does not.
+      if (this.tombstones.has(candidate.handle)) continue;
+      this.tombstones.set(candidate.handle, candidate);
+      restored++;
+    }
+    this.trimTombstones();
+    return restored;
+  }
+
+  private trimTombstones(): void {
     while (this.tombstones.size > MAX_TOMBSTONES) {
       const oldest = [...this.tombstones.values()].reduce((a, b) => (a.completedAt <= b.completedAt ? a : b));
       this.tombstones.delete(oldest.handle);

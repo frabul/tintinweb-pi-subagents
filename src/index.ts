@@ -19,7 +19,7 @@ import { Type } from "@sinclair/typebox";
 import { abortable } from "./abortable.js";
 import { hasAgentBadge, renderAgentName } from "./agent-color.js";
 import { buildNewAgentFile, disableInContent, enableInContent, findAgentFile, isEmptyStub, locateAgentFile, personalAgentsDir, projectAgentsDir, serializeAgentFile } from "./agent-file-toggle.js";
-import { AgentManager, isTopLevelAgent } from "./agent-manager.js";
+import { AgentManager, isTopLevelAgent, SUBAGENT_RECORD_ENTRY } from "./agent-manager.js";
 import { getAgentConversation, getDefaultMaxContextLength, getDefaultMaxTurns, getGraceTurns, getRememberAgents, normalizeMaxContextLength, normalizeMaxTurns, resolveEffectiveMaxTurns, SUBAGENT_TOOL_NAMES, setDefaultMaxTurns, setGraceTurns, setRememberAgents, steerAgent } from "./agent-runner.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getAllTypes, getAvailableTypes, getConfig, getFallbackSubagent, isDefaultsDisabled, NO_FALLBACK, registerAgents, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent } from "./agent-types.js";
 import { inChildSessionContext } from "./child-context.js";
@@ -607,11 +607,20 @@ export default function (pi: ExtensionAPI) {
       pi.events.emit("subagents:completed", eventData);
     }
 
-    // Persist final record for cross-extension history reconstruction
-    pi.appendEntry("subagents:record", {
+    // Persist final record for cross-extension history reconstruction, plus the
+    // little a tombstone needs: after a reload or `/resume` the in-memory handle
+    // index is gone, and these entries are what rebuilds it (see
+    // `AgentManager.restoreTombstones`). `sessionFile` is the only pointer back
+    // to the conversation; `handle`/`alias` are what address it. Nested children
+    // have neither, so they stay out of the index.
+    pi.appendEntry(SUBAGENT_RECORD_ENTRY, {
       id: record.id, type: record.type, description: record.description,
       status: record.status, result: record.result, error: record.error,
       startedAt: record.startedAt, completedAt: record.completedAt,
+      handle: record.handle, alias: record.alias, sessionFile: record.sessionFile,
+      // Restored tombstones are rendered by `/agents → History`; without these a
+      // resumed session would report every remembered agent as "0 token".
+      toolUses: record.toolUses, lifetimeUsage: { ...record.lifetimeUsage },
     });
 
     // Skip notification if result was already consumed via get_subagent_result
@@ -868,6 +877,12 @@ export default function (pi: ExtensionAPI) {
       fleet.setUICtx(ctx.ui as any);
     }
     manager.clearCompleted(true);
+    // Rebuild the handle index from the session being opened. `/resume` and a
+    // reload start with an empty manager, so without this every evicted agent's
+    // conversation would stay on disk but unreachable by `@handle` or `resume`.
+    // The ACTIVE BRANCH is what counts: a record written on a branch the user
+    // navigated away from is not part of the conversation being resumed.
+    manager.restoreTombstones(ctx.sessionManager?.getBranch?.() ?? []);
     // Guard mirrors the `!scheduler.isActive()` pattern below: session_start
     // fires once per activation, but a double-bind must not leak listeners.
     if (!rpcHandle) {
