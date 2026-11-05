@@ -178,7 +178,7 @@ export interface AgentRecord {
    * created (spawn/startResume) or the inline coordinator resume starts.
    * Records that never get there (queued cancellations, already-aborted
    * queued spawns, startup failures) stay false: they have no run, so the
-   * permanent store must not count a run or an elapsed duration for them.
+   * session total must not count a run or an elapsed duration for them.
    */
   started: boolean;
   result?: string;
@@ -241,9 +241,8 @@ export interface AgentRecord {
    * nested-tools.ts deliberately books a hidden child's usage into the whole
    * ancestor chain so it shows up on a record a human can see, which makes
    * those records useless as a basis for anything that must count each message
-   * once. The permanent lifetime store folds `ownLifetimeUsage` — the
-   * non-overlapping accounting source. Same shape and eager initialization as
-   * `lifetimeUsage`.
+   * once. The evicted store folds `ownLifetimeUsage` — the non-overlapping
+   * accounting source. Same shape and eager initialization as `lifetimeUsage`.
    */
   ownLifetimeUsage: LifetimeUsage;
   /** Number of times this agent's session has compacted. Initialized to 0 at spawn. */

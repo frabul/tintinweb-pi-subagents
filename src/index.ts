@@ -25,9 +25,9 @@ import { BUILTIN_TOOL_NAMES, getAgentConfig, getAllTypes, getAvailableTypes, get
 import { inChildSessionContext } from "./child-context.js";
 import { type RpcHandle, registerRpcHandlers } from "./cross-extension-rpc.js";
 import { loadCustomAgents, parseAgentFrontmatter } from "./custom-agents.js";
+import { getEvictedStats, resetEvictedStats } from "./evicted-stats.js";
 import { GroupJoinManager } from "./group-join.js";
 import { resolveAgentInvocationConfig, resolveJoinMode } from "./invocation-config.js";
-import { getAllTimeStats } from "./lifetime-stats.js";
 import { describeMention, handleBase, isReservedHandle, parseMention, resolveHandleToType, stripAgentPrefix } from "./mention.js";
 import { runMentionClone } from "./mention-clone.js";
 import { describeModel, type ModelRegistry, resolveModel } from "./model-resolver.js";
@@ -259,55 +259,78 @@ export const WORKFLOW_FILE_FLAG = "subagents-workflow-file";
 /**
  * Stats headline for the /agents menu title.
  *
- * Merged total: live records + permanent store (evicted work). Single
- * `Total:` line replaces the former `Session total` / `All-time total` split
- * that made `All-time lower than Session` possible while agents were still
- * live (their stats had not yet been folded on eviction). Weighted token
- * formula from Decision 2; cost via formatCost.
+ * SESSION total: every agent the current session knows about — live records,
+ * tombstones (evicted agents whose conversation is still reopenable) and the
+ * evicted store that stands in for departures leaving no tombstone. `/new`
+ * starts from zero because records and tombstones go with the old session;
+ * `/resume` counts what `restoreTombstones()` reads back out of the session
+ * file. Nothing is carried across sessions, so the headline can never report
+ * agents the menu cannot show. Weighted token formula from Decision 2; cost
+ * via formatCost.
  */
 export function agentsMenuTitle(
-  agents: { lifetimeUsage: LifetimeUsage; toolUses: number; started?: boolean; startedAt?: number; completedAt?: number }[],
+  agents: MenuStats[],
+  tombstones: MenuStats[] = [],
 ): string {
-  const sessionUsage: LifetimeUsage = { input: 0, output: 0, cacheWrite: 0 };
-  for (const a of agents) addUsage(sessionUsage, a.lifetimeUsage);
-  const sessionToolUses = agents.reduce((sum, a) => sum + a.toolUses, 0);
-  // Live runs/duration so the merged total already counts running/completed
-  // agents that have not yet been evicted (folded into the store). Agents
-  // without timing info (e.g. test stubs) contribute a run only when they
-  // have work; never-started queued agents (started===false) never count.
-  let liveRuns = 0;
-  let liveDurationMs = 0;
+  // A record and its tombstone are never both live — `tombstone()` runs as the
+  // record leaves the map, and `restoreTombstones()` skips names a live record
+  // holds. The id guard keeps a hand-built caller from double counting anyway.
+  const liveIds = new Set(agents.map(a => a.id).filter((id): id is string => typeof id === "string"));
+  const evictedAgents = tombstones.filter(t => !t.id || !liveIds.has(t.id));
+
+  const usage: LifetimeUsage = { input: 0, output: 0, cacheWrite: 0 };
+  for (const a of [...agents, ...evictedAgents]) addUsage(usage, a.lifetimeUsage);
+  const toolUses = [...agents, ...evictedAgents].reduce((sum, a) => sum + a.toolUses, 0);
+
+  // Runs/duration by entry. Live agents without timing info (e.g. test stubs)
+  // contribute a run only when they have work; never-started queued agents
+  // (started===false) never count. Tombstones are always settled runs.
+  let runs = 0;
+  let durationMs = 0;
   for (const a of agents) {
     if (a.started === false) continue;
     const hasWork = getLifetimeTotal(a.lifetimeUsage) > 0 || a.toolUses > 0;
     // Explicit started flag wins; otherwise only count agents that did work
     // so a zero-usage stub (empty Sessions test) does not produce "1 run".
-    if (a.started === true || (a.started === undefined && hasWork)) liveRuns += 1;
+    if (a.started === true || (a.started === undefined && hasWork)) runs += 1;
     else if (a.started === undefined && !hasWork) continue;
     if (typeof a.startedAt === "number") {
       const end = typeof a.completedAt === "number" ? a.completedAt : Date.now();
-      liveDurationMs += Math.max(0, end - a.startedAt);
+      durationMs += Math.max(0, end - a.startedAt);
     }
   }
+  for (const t of evictedAgents) {
+    if (typeof t.startedAt !== "number") continue;
+    runs += 1;
+    if (typeof t.completedAt === "number") durationMs += Math.max(0, t.completedAt - t.startedAt);
+  }
 
-  const allTime = getAllTimeStats();
-  const combinedUsage: LifetimeUsage = { input: 0, output: 0, cacheWrite: 0 };
-  addUsage(combinedUsage, allTime.lifetimeUsage);
-  addUsage(combinedUsage, sessionUsage);
-  const combinedToolUses = allTime.toolUses + sessionToolUses;
-  const combinedRuns = allTime.runs + liveRuns;
-  const combinedDurationMs = allTime.durationMs + liveDurationMs;
+  const evicted = getEvictedStats();
+  addUsage(usage, evicted.lifetimeUsage);
+  const totalToolUses = toolUses + evicted.toolUses;
+  const totalRuns = runs + evicted.runs;
+  const totalDurationMs = durationMs + evicted.durationMs;
 
   const parts: string[] = [];
-  const tokens = getLifetimeTotal(combinedUsage);
+  const tokens = getLifetimeTotal(usage);
   if (tokens > 0) parts.push(formatTokens(tokens));
-  const cost = formatCost(getLifetimeCost(combinedUsage));
+  const cost = formatCost(getLifetimeCost(usage));
   if (cost) parts.push(cost);
-  if (combinedToolUses > 0) parts.push(`󱁤 ${combinedToolUses}`);
-  if (combinedRuns > 0) parts.push(`${combinedRuns} run${combinedRuns === 1 ? "" : "s"}`);
-  if (combinedDurationMs > 0) parts.push(formatMs(combinedDurationMs));
+  if (totalToolUses > 0) parts.push(`󱁤 ${totalToolUses}`);
+  if (totalRuns > 0) parts.push(`${totalRuns} run${totalRuns === 1 ? "" : "s"}`);
+  if (totalDurationMs > 0) parts.push(formatMs(totalDurationMs));
   if (parts.length === 0) return "Agents";
-  return `Agents\n  Total: ${parts.join(" · ")}`;
+  return `Agents\n  Session total: ${parts.join(" · ")}`;
+}
+
+/** Anything the menu headline can count: a live record, a tombstone, or the store. */
+interface MenuStats {
+  id?: string;
+  lifetimeUsage: LifetimeUsage;
+  toolUses: number;
+  started?: boolean;
+  startedAt?: number;
+  completedAt?: number;
 }
 
 /**
@@ -892,6 +915,10 @@ export default function (pi: ExtensionAPI) {
       widget.setUICtx(ctx.ui);
       fleet.setUICtx(ctx.ui as any);
     }
+    // The headline is a SESSION total, so what the previous session evicted
+    // into the store stops counting here. `/resume` is unaffected either way:
+    // the agents it counts come back from the session file, not this store.
+    resetEvictedStats();
     manager.clearCompleted(true);
     // Rebuild the handle index from the session being opened. `/resume` and a
     // reload start with an empty manager, so without this every evicted agent's
@@ -3092,7 +3119,7 @@ Notes:
       ctx.ui.notify(noAgentsMsg, "info");
     }
 
-    const choice = await ctx.ui.select(agentsMenuTitle(agents), options);
+    const choice = await ctx.ui.select(agentsMenuTitle(agents, manager.listTombstones()), options);
     if (!choice) return;
 
     if (choice.startsWith("Running agents (")) {

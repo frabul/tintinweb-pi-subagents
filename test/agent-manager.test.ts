@@ -783,7 +783,7 @@ describe("AgentManager — lifetime usage + compaction count are eagerly initial
       input: 300, output: 130, cacheWrite: 30, cost: 0.03,
     });
     // Without descendants there is nothing propagated, so the record's own
-    // spend matches its lifetimeUsage — the field the permanent store folds.
+    // spend matches its lifetimeUsage — the field the evicted store folds.
     expect(manager.getRecord(id)!.ownLifetimeUsage).toEqual({
       input: 300, output: 130, cacheWrite: 30, cost: 0.03,
     });

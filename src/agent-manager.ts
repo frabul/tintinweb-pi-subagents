@@ -12,7 +12,7 @@ import { isAbsolute } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import type { AgentSession, ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
-import { accumulateLifetimeStats } from "./lifetime-stats.js";
+import { accumulateEvictedStats } from "./evicted-stats.js";
 import { assignHandle, handleBase } from "./mention.js";
 import { describeModel } from "./model-resolver.js";
 import type { AgentInvocation, AgentRecord, AgentTombstone, IsolationMode, MentionResolution, SubagentType, ThinkingLevel } from "./types.js";
@@ -496,8 +496,8 @@ export class AgentManager {
       // switch to "running" in startAgent.
       status: "queued",
       // Flips to true when the run promise is created — the boundary between
-      // "queued / still starting up" and "actually executing". The permanent
-      // store folds only records past this point: a queued cancellation or a
+      // "queued / still starting up" and "actually executing". Folding stops
+      // short of records that never crossed it: a queued cancellation or a
       // startup failure never ran, so it must not count as a run with an
       // elapsed time.
       started: false,
@@ -1382,25 +1382,31 @@ export class AgentManager {
     return true;
   }
 
-  /** Dispose a record's session and remove it from the map. */
-  private removeRecord(id: string, record: AgentRecord): void {
-    this.tombstone(record);
-    // Fold the departing record's stats into the permanent store first: this is
-    // the single funnel for the 10-minute cleanup timer and clearCompleted()
-    // evictions, so everything a subagent did stays countable over time even
-    // though the record itself is gone. (The quit path clears the map directly
-    // in dispose() — with an in-memory store there is nothing left to read
-    // after the process exits, so no fold is needed there.)
+  /**
+   * Dispose a record's session and remove it from the map.
+   *
+   * `countStats` is false at a session boundary (`clearCompleted`): there the
+   * record belongs to a session that is over, and the `/agents` headline counts
+   * the CURRENT session — a `/new` total starts from zero.
+   */
+  private removeRecord(id: string, record: AgentRecord, countStats = true): void {
+    const kept = this.tombstone(record);
+    // A departing record's numbers have to stay countable, or the session total
+    // would shrink as agents age out. A tombstone already carries them (the
+    // headline sums `listTombstones()`), so only an eviction that leaves no
+    // tombstone behind folds into the evicted store: an agent whose session was
+    // in memory has no conversation to keep, and one the index has no room for
+    // is folded by `trimTombstones()` as it is dropped.
     //
     // Only a record that actually began executing counts as a run: a queued
     // cancellation, an already-aborted queued spawn, or a startup failure never
     // reached the run promise (`started` stays false), so folding it would bump
-    // the all-time run count and book queue/startup elapsed time as if it were
-    // a run. Its usage and tool uses are zero by construction, so skipping the
-    // fold loses nothing. A started run is counted even at zero tokens — runs
-    // and duration describe the execution, not the spend.
-    if (record.started) {
-      accumulateLifetimeStats({
+    // the run count and book queue/startup elapsed time as if it were a run.
+    // Its usage and tool uses are zero by construction, so skipping the fold
+    // loses nothing. A started run is counted even at zero tokens — runs and
+    // duration describe the execution, not the spend.
+    if (countStats && !kept && record.started) {
+      accumulateEvictedStats({
         // Own spend only, deliberately: `lifetimeUsage` also carries every
         // descendant's usage — nested-tools.ts books a hidden child's spend
         // into the whole ancestor chain so it shows up on a record a human can
@@ -1433,9 +1439,12 @@ export class AgentManager {
    * conversation later. Nothing to keep unless it has both a handle to be
    * addressed by and a session file to reopen — an in-memory session leaves no
    * transcript, so the mention would have nothing to continue from.
+   *
+   * Returns whether an entry was kept: a caller folding the departing record's
+   * stats must not also count what the tombstone now carries.
    */
-  private tombstone(record: AgentRecord): void {
-    if (!record.handle || !record.sessionFile) return;
+  private tombstone(record: AgentRecord): boolean {
+    if (!record.handle || !record.sessionFile) return false;
     this.tombstones.set(record.handle, {
       handle: record.handle,
       alias: record.alias,
@@ -1452,6 +1461,7 @@ export class AgentManager {
     // Bound the memory a long session can accumulate. Oldest first, since the
     // agent someone still wants to reach is the one they used most recently.
     this.trimTombstones();
+    return true;
   }
 
   /**
@@ -1514,6 +1524,15 @@ export class AgentManager {
     while (this.tombstones.size > MAX_TOMBSTONES) {
       const oldest = [...this.tombstones.values()].reduce((a, b) => (a.completedAt <= b.completedAt ? a : b));
       this.tombstones.delete(oldest.handle);
+      // Off the index is not out of the session: the headline sums tombstones,
+      // so a trimmed one has to hand its numbers to the store that stands in
+      // for the tombstones it can no longer sum.
+      accumulateEvictedStats({
+        lifetimeUsage: oldest.lifetimeUsage,
+        toolUses: oldest.toolUses,
+        durationMs: Math.max(0, oldest.completedAt - oldest.startedAt),
+        runs: 1,
+      });
     }
   }
 
@@ -1536,7 +1555,7 @@ export class AgentManager {
     for (const [id, record] of this.agents) {
       if (record.status === "running" || record.status === "queued") continue;
       if (skipUnconsumed && !record.resultConsumed) continue;
-      this.removeRecord(id, record);
+      this.removeRecord(id, record, false);
     }
     // Unconditional: both callers are session boundaries (`session_start` and
     // `session_before_switch`), and `skipUnconsumed` only spares records whose

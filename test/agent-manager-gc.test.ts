@@ -10,7 +10,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentManager } from "../src/agent-manager.js";
-import { getAllTimeStats, resetLifetimeStats } from "../src/lifetime-stats.js";
+import { getEvictedStats, resetEvictedStats } from "../src/evicted-stats.js";
 import { addUsage } from "../src/usage.js";
 
 vi.mock("../src/agent-runner.js", () => ({
@@ -37,8 +37,8 @@ describe("AgentManager — record GC", () => {
   let manager: AgentManager;
 
   beforeEach(() => {
-    // The permanent store is module-level — start each test from zero.
-    resetLifetimeStats();
+    // The evicted store is module-level — start each test from zero.
+    resetEvictedStats();
     // Before construction: the cleanup interval is started in the constructor.
     vi.useFakeTimers();
   });
@@ -158,7 +158,7 @@ describe("AgentManager — record GC", () => {
     expect(manager.getRecord(id)).toBeUndefined(); // aged out on a later tick
   });
 
-  it("folds an evicted record's stats into the permanent store", async () => {
+  it("keeps an evicted record's stats when it leaves no tombstone", async () => {
     manager = new AgentManager();
     const { id, record } = await settled("stale");
     record.toolUses = 7;
@@ -174,14 +174,17 @@ describe("AgentManager — record GC", () => {
     await vi.advanceTimersByTimeAsync(TICK);
 
     expect(manager.getRecord(id)).toBeUndefined();
-    const stats = getAllTimeStats();
+    const stats = getEvictedStats();
     expect(stats.runs).toBe(1);
     expect(stats.toolUses).toBe(7);
     expect(stats.lifetimeUsage).toMatchObject({ input: 100, output: 50, cacheWrite: 10, cacheRead: 200, cost: 0.002 });
     expect(stats.durationMs).toBe(30_000);
   });
 
-  it("folds stats through clearCompleted() too", async () => {
+  it("carries no stats across a session boundary", async () => {
+    // `clearCompleted` runs from `session_start` / `session_before_switch`: the
+    // record belongs to a session that is over, and the menu headline counts
+    // the current one, so nothing may be folded on the way out.
     manager = new AgentManager();
     const { record } = await settled("swept");
     record.toolUses = 3;
@@ -189,16 +192,15 @@ describe("AgentManager — record GC", () => {
     manager.clearCompleted();
 
     expect(manager.listAgents()).toHaveLength(0);
-    const stats = getAllTimeStats();
-    expect(stats.runs).toBe(1);
-    expect(stats.toolUses).toBe(3);
+    expect(getEvictedStats().runs).toBe(0);
+    expect(getEvictedStats().toolUses).toBe(0);
   });
 
   it("counts a nested child's spend exactly once when parent and child are both evicted", async () => {
     // nested-tools.ts books a hidden child's usage into every ancestor's
     // `lifetimeUsage` so the top-level record shows the whole branch to the
     // human. If removeRecord folded that field, a child evicted alongside its
-    // parent would be counted twice in the permanent store — once as the
+    // parent would be counted twice in the evicted store — once as the
     // child's own fold, once inside the parent's. The fold reads
     // `ownLifetimeUsage` (the record's own `message_end` deltas) instead, so
     // every record contributes exactly itself.
@@ -237,7 +239,7 @@ describe("AgentManager — record GC", () => {
 
     expect(manager.getRecord(parentId)).toBeUndefined();
     expect(manager.getRecord(childId)).toBeUndefined();
-    const stats = getAllTimeStats();
+    const stats = getEvictedStats();
     expect(stats.runs).toBe(2);
     // Each agent's own spend once: 100/50/5 (parent) + 100/50/5 (child).
     // Folding `lifetimeUsage` instead would have produced 300/150/15 — the
@@ -265,7 +267,7 @@ describe("AgentManager — record GC", () => {
     await vi.advanceTimersByTimeAsync(TICK);
 
     expect(manager.getRecord(id)).toBeUndefined();
-    const stats = getAllTimeStats();
+    const stats = getEvictedStats();
     expect(stats.runs).toBe(1);
     expect(stats.durationMs).toBe(15_000);
     expect(stats.lifetimeUsage).toEqual({ input: 0, output: 0, cacheWrite: 0 });
@@ -287,7 +289,7 @@ describe("AgentManager — record GC", () => {
     await vi.advanceTimersByTimeAsync(TICK);
 
     expect(manager.getRecord(waiterId)).toBeUndefined();
-    const stats = getAllTimeStats();
+    const stats = getEvictedStats();
     expect(stats.runs).toBe(0);
     expect(stats.durationMs).toBe(0);
     expect(stats.lifetimeUsage).toEqual({ input: 0, output: 0, cacheWrite: 0 });
@@ -315,7 +317,7 @@ describe("AgentManager — record GC", () => {
     await vi.advanceTimersByTimeAsync(TICK);
 
     expect(manager.getRecord(id)).toBeUndefined();
-    const stats = getAllTimeStats();
+    const stats = getEvictedStats();
     expect(stats.runs).toBe(0);
     expect(stats.durationMs).toBe(0);
   });
@@ -357,7 +359,7 @@ describe("AgentManager — record GC", () => {
     await vi.advanceTimersByTimeAsync(TICK);
 
     expect(manager.getRecord(victimId)).toBeUndefined();
-    const stats = getAllTimeStats();
+    const stats = getEvictedStats();
     expect(stats.runs).toBe(0);
     expect(stats.durationMs).toBe(0);
   });
@@ -370,7 +372,7 @@ describe("AgentManager — tombstones outliving the GC", () => {
   let manager: AgentManager;
 
   beforeEach(() => {
-    resetLifetimeStats();
+    resetEvictedStats();
     vi.useFakeTimers();
   });
   afterEach(() => {
@@ -412,12 +414,33 @@ describe("AgentManager — tombstones outliving the GC", () => {
     // Without a file there is no conversation to reopen, so promising a resume
     // would be a lie — the mention has to fall through to starting a new agent.
     manager = new AgentManager();
-    await evictable("Explore", "ephemeral", undefined);
+    const { record } = await evictable("Explore", "ephemeral", undefined);
+    record.toolUses = 4;
+    record.startedAt = record.completedAt! - 30_000;
 
     await vi.advanceTimersByTimeAsync(TICK);
 
     expect(manager.resolveMention("explore")).toBeUndefined();
     expect(manager.listTombstones()).toHaveLength(0);
+    // No tombstone means nothing for the headline to sum, so the eviction folds
+    // its numbers instead — the total must not shrink just because the agent
+    // left no conversation behind.
+    expect(getEvictedStats()).toMatchObject({ runs: 1, toolUses: 4, durationMs: 30_000 });
+  });
+
+  it("lets the tombstone carry the stats of an eviction it kept", async () => {
+    // One agent, one set of numbers: the tombstone is summed by the headline, so
+    // folding it too would double it.
+    manager = new AgentManager();
+    const { record } = await evictable("Explore", "kept", "/sessions/kept.jsonl");
+    record.toolUses = 4;
+
+    await vi.advanceTimersByTimeAsync(TICK);
+
+    expect(manager.listTombstones()).toHaveLength(1);
+    expect(manager.listTombstones()[0]).toMatchObject({ toolUses: 4, status: "completed" });
+    expect(getEvictedStats().runs).toBe(0);
+    expect(getEvictedStats().toolUses).toBe(0);
   });
 
   it("holds the evicted handle so a later agent of the same type can't shadow it", async () => {
@@ -461,6 +484,9 @@ describe("AgentManager — tombstones outliving the GC", () => {
     expect(manager.listTombstones()).toHaveLength(100);
     expect(manager.resolveMention("explore")).toBeUndefined(); // run-0's handle
     expect(manager.resolveMention("explore-101")?.kind).toBe("tombstone");
+    // The one the cap pushed out is still this session's work: it folds into
+    // the store rather than vanishing from the headline.
+    expect(getEvictedStats().runs).toBe(1);
   });
 
   it("hands a reclaimed name straight back, numbering nothing", async () => {

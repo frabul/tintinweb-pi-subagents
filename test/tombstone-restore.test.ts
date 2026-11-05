@@ -23,7 +23,8 @@ vi.mock("../src/agent-runner.js", async () => {
 
 import { AgentManager, SUBAGENT_RECORD_ENTRY } from "../src/agent-manager.js";
 import { resumeAgent, runAgent } from "../src/agent-runner.js";
-import subagentsExtension from "../src/index.js";
+import { accumulateEvictedStats, getEvictedStats } from "../src/evicted-stats.js";
+import subagentsExtension, { agentsMenuTitle } from "../src/index.js";
 import { ctx, flush, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
 
 const manager = () => (globalThis as any)[Symbol.for("pi-subagents:manager")];
@@ -114,6 +115,19 @@ describe("AgentManager.restoreTombstones", () => {
 
     // The whole point: the name resolves to something that can be reopened.
     expect(mgr.resolveMention("general-purpose")).toEqual({ kind: "tombstone", entry: tombstone });
+  });
+
+  it("counts a restored agent in the session total", () => {
+    // The `/agents` headline is a session total, and after `/resume` the only
+    // record of the agents this session ran is what the file gives back — so a
+    // restored tombstone has to be counted, or History would list more work
+    // than the total admits.
+    mgr = new AgentManager(() => {});
+    mgr.restoreTombstones([recordEntry(recordData())]);
+
+    const title = agentsMenuTitle(mgr.listAgents(), mgr.listTombstones());
+    // Weighted: 3 × 50 + 100 + 10 = 260; 1 run over the entry's 60s.
+    expect(title).toContain("Session total: 260 token · ~$0.02 · 󱁤 4 · 1 run · 60.0s");
   });
 
   it("keeps the alias addressable too", () => {
@@ -251,6 +265,27 @@ describe("session_start rebuild", () => {
     delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
     return boot();
   }
+
+  it("starts the session total from zero", async () => {
+    // The headline is a session total: what the previous session folded into
+    // the evicted store must not survive the `/new` that opened this one.
+    accumulateEvictedStats({
+      lifetimeUsage: { input: 1_000, output: 500, cacheWrite: 100 },
+      toolUses: 9,
+      durationMs: 60_000,
+      runs: 3,
+    });
+    const { lifecycle } = boot();
+
+    await lifecycle.get("session_start")?.({}, resumedCtx([]));
+
+    expect(getEvictedStats()).toEqual({
+      lifetimeUsage: { input: 0, output: 0, cacheWrite: 0 },
+      toolUses: 0,
+      durationMs: 0,
+      runs: 0,
+    });
+  });
 
   it("records the handle and session file when an agent settles", async () => {
     const { pi, tools } = boot();
