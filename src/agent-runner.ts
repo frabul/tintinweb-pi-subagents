@@ -457,6 +457,8 @@ export interface RunOptions {
    * prompt continues it. Everything else — tools, model, system prompt, turn
    * caps — is still resolved from the agent type, so the continuation runs
    * under the type's *current* definition, not the one the original run used.
+   * An explicit `model`/`thinkingLevel`/turn cap still outranks that: those are
+   * this call's own instructions, not a property of the session being reopened.
    */
   resumeSessionFile?: string;
   /**

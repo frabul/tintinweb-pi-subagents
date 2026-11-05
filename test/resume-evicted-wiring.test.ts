@@ -205,6 +205,70 @@ describe("Agent tool — resume an evicted agent", () => {
     expect(textOf(second)).toContain(`Agent ID: ${reopenedId}`);
   });
 
+  it("lets the call's model and thinking override the resumed agent's frontmatter", async () => {
+    // A reopen used to forward neither, so a resume silently ran on the agent
+    // file's defaults even when the caller asked for a different model or level
+    // — the opposite of what a fresh spawn does with the same parameters.
+    const { tools } = boot();
+    const id = await spawnSettled(tools);
+    await evict(id);
+
+    const model = { provider: "anthropic", id: "claude-haiku-4-5", name: "Claude Haiku 4.5" };
+    vi.mocked(runAgent).mockClear();
+    await tools.get("Agent").execute(
+      "tc-resume",
+      {
+        prompt: "keep going",
+        description: "keep going",
+        subagent_type: "general-purpose",
+        resume: id,
+        model: "anthropic/claude-haiku-4-5",
+        thinking: "high",
+        max_turns: 3,
+      },
+      undefined,
+      undefined,
+      ctx({
+        model: { provider: "anthropic", id: "claude-opus-4-5" },
+        modelRegistry: { find: vi.fn(() => model), getAvailable: vi.fn(() => [model]) },
+      }),
+    );
+
+    expect(vi.mocked(runAgent)).toHaveBeenCalledWith(
+      expect.anything(),
+      "general-purpose",
+      "keep going",
+      expect.objectContaining({
+        resumeSessionFile: sessionPath(),
+        model,
+        thinkingLevel: "high",
+        maxTurns: 3,
+      }),
+    );
+  });
+
+  it("forwards nothing when the call overrides nothing, so the frontmatter decides", async () => {
+    const { tools } = boot();
+    const id = await spawnSettled(tools);
+    await evict(id);
+
+    vi.mocked(runAgent).mockClear();
+    await tools.get("Agent").execute(
+      "tc-resume",
+      { prompt: "keep going", description: "keep going", subagent_type: "general-purpose", resume: id, thinking: "  " },
+      undefined,
+      undefined,
+      ctx(),
+    );
+
+    const options = vi.mocked(runAgent).mock.calls[0][3] as any;
+    expect(options.resumeSessionFile).toBe(sessionPath());
+    expect(options.model).toBeUndefined();
+    // A blank string is an omission, not a request for the session default.
+    expect(options.thinkingLevel).toBeUndefined();
+    expect(options.maxTurns).toBeUndefined();
+  });
+
   it("reports a deleted session file and frees the handle", async () => {
     const { tools } = boot();
     const id = await spawnSettled(tools);

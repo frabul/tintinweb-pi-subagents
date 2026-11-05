@@ -38,7 +38,7 @@ import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import { applyAndEmitLoaded, loadSettings, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
 import { getStatusNote, partialOutputSuffix } from "./status-note.js";
-import { type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type AgentTombstone, type JoinMode, type NotificationDetails, type SubagentType, type ViewerMarkdownMode, type WidgetMode } from "./types.js";
+import { type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type AgentTombstone, type JoinMode, type NotificationDetails, type SubagentType, type ThinkingLevel, type ViewerMarkdownMode, type WidgetMode } from "./types.js";
 import { createMentionProvider, mentionRoster, type TypeInfo } from "./ui/agent-mention.js";
 import {
   type AgentActivity,
@@ -781,11 +781,23 @@ export default function (pi: ExtensionAPI) {
    * caller's `subagent_type`: reopening a conversation under a different
    * agent's prompt and tools is not continuing it, and the new record would
    * re-tombstone under the substitute, so the name would never come back.
+   *
+   * `overrides` carries the CALLER's own explicit parameters, not the values
+   * resolved against the type the schema made it repeat. runAgent fills every
+   * field left undefined here from the type it just re-resolved, so passing the
+   * caller's settings alone is what keeps the usual precedence — caller wins,
+   * the resumed agent's frontmatter fills the rest — on this path too.
    */
   const resumeTombstone = (
     ctxRef: ExtensionContext,
     entry: AgentTombstone,
     prompt: string,
+    overrides: {
+      model?: ExtensionContext["model"];
+      thinkingLevel?: ThinkingLevel;
+      maxTurns?: number;
+      maxContextLength?: number;
+    } = {},
   ): { kind: "resumed"; id: string } | { kind: "missing" } | { kind: "unavailable" } => {
     // Checked here rather than left to SessionManager.open: that runs inside
     // runAgent, whose rejection lands on the record as an agent error instead
@@ -811,6 +823,10 @@ export default function (pi: ExtensionAPI) {
       reclaim: { handle: entry.handle, alias: entry.alias },
       resumeSessionFile: entry.sessionFile,
       isBackground: true,
+      // Undefined for a `@handle` resume (no tool call, so nothing to override)
+      // and spread rather than assigned so an omitted field stays absent for
+      // runAgent's frontmatter fallback.
+      ...overrides,
     });
     return { kind: "resumed", id };
   };
@@ -1019,6 +1035,8 @@ export default function (pi: ExtensionAPI) {
         // agent, so its frontmatter is what governs — `output_transcript: false`
         // must keep holding, since record.outputFile is the sole gate every
         // downstream consumer keys off and a resume must not re-open it.
+        // No overrides: a mention carries no model/thinking parameters, so the
+        // frontmatter is all there is to go on.
         const config = getAgentConfig(record.type);
         const resumedRecord = await startBackgroundResume(ctx, record, mention.message, {
           outputTranscript: config?.outputTranscript ?? getOutputTranscriptDefault(),
@@ -1943,9 +1961,10 @@ Notes:
        * snapshot of what this call REQUESTED, and pi may have resolved a
        * different model or clamped the thinking level (agent-manager writes the
        * effective values back when the session reports them). Resume goes
-       * further and ignores the model/thinking parameters outright — it runs on
-       * the session it is reopening — so rendering the base there advertises
-       * settings the run never used.
+       * further: a live one continues the session it already owns, so the
+       * model/thinking parameters cannot apply to it, and a reopened one runs
+       * on whatever that session's type and this call's overrides produced —
+       * so rendering the base there advertises settings the run never used.
        *
        * The mode label is rebuilt rather than carried over: it hangs off the
        * agent TYPE, not the invocation, so tags taken straight from
@@ -2040,15 +2059,24 @@ Notes:
           }
         }
         if (!existing && evicted) {
-          // No model/thinking/max_turns forwarded, deliberately: the reopened
-          // session already carries the first two, and the turn budget belongs
-          // to the agent's OWN re-resolved definition — `subagent_type` on this
-          // call was required by the schema but is ignored for a resume, so its
-          // frontmatter must not size a conversation it never ran. No `.output`
-          // transcript either: a new record id would open a new file that the
-          // prior run's turns are not in; that is mention-resume's behaviour
-          // too, and the result simply omits the path.
-          const resumed = resumeTombstone(ctx, evicted, params.prompt as string);
+          // Only what this call EXPLICITLY set is forwarded. The resumed agent's
+          // own frontmatter fills the rest, which is why the model/thinking
+          // resolved against `subagent_type` are not passed: that type is
+          // required by the schema but ignored for a resume, so its frontmatter
+          // must not size a conversation it never ran. `params` is the caller's
+          // input, and runAgent applies `option ?? frontmatter` to each field,
+          // so an omitted one falls back to the type actually reopened.
+          // No `.output` transcript either: a new record id would open a new
+          // file that the prior run's turns are not in; that is
+          // mention-resume's behaviour too, and the result omits the path.
+          const resumed = resumeTombstone(ctx, evicted, params.prompt as string, {
+            model: resolvedConfig.modelFromParams ? model : undefined,
+            // Normalized like invoke-config does: an LLM's blank string is an
+            // omission, not a request for the session's default level.
+            thinkingLevel: (params.thinking?.trim() || undefined) as ThinkingLevel | undefined,
+            maxTurns: params.max_turns,
+            maxContextLength: params.max_context_length,
+          });
           if (resumed.kind === "missing") {
             return textResult(
               `Agent "${ref}" cannot be resumed — its session file is gone, so the conversation can no longer be reopened.`,
