@@ -114,6 +114,42 @@ describe("SubagentScheduler — end-to-end with real timers", () => {
     expect(final.lastRun).toBeDefined();
   });
 
+  it("forwards the job's parameters as spawnParams for a later reopen", async () => {
+    // A fired run settles under a handle like any top-level spawn. Without
+    // these, reopening it after eviction would fall back to the type's current
+    // frontmatter and silently drop how the job was configured.
+    const manager = makeFaithfulManager("completed");
+    const model = { provider: "anthropic", id: "claude-haiku-4-5", name: "Claude Haiku 4.5" };
+    const pi = makePi();
+    scheduler.start(pi, {
+      ...makeCtx(),
+      modelRegistry: { find: () => model, getAll: () => [model], getAvailable: () => [model] },
+    }, manager, store);
+
+    const future = new Date(Date.now() + 100).toISOString();
+    scheduler.addJob({
+      name: "e2e-params",
+      description: "test",
+      schedule: future,
+      subagent_type: "general-purpose",
+      prompt: "hello",
+      model: "haiku",
+      thinking: "high",
+      max_turns: 3,
+      max_context_length: 50_000,
+      isolated: true,
+    });
+
+    await waitFor(() => manager.spawn.mock.calls.length === 1);
+    expect(manager.spawn.mock.calls[0][4].spawnParams).toEqual({
+      model: "anthropic/claude-haiku-4-5",
+      thinkingLevel: "high",
+      maxTurns: 3,
+      maxContextLength: 50_000,
+      isolated: true,
+    });
+  });
+
   it("one-shot job that errors: store records lastStatus error (regression — bug #1)", async () => {
     const manager = makeFaithfulManager("error");  // Agent terminates with error status
     const pi = makePi();

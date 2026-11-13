@@ -127,6 +127,25 @@ export type ViewerMarkdownMode = 'off' | 'assistant' | 'all';
 export type AgentMentionMode = 'model' | 'direct' | 'off';
 
 /**
+ * The caller-supplied spawn parameters worth replaying when an evicted agent is
+ * reopened.
+ *
+ * Captured from what the CALL set, not from the values it resolved to: a field
+ * the caller omitted has to keep following the agent type's current frontmatter
+ * on resume, while one the caller pinned has to stay pinned. The model is stored
+ * as the canonical `provider/id` its spawn resolved to, since a `Model` object
+ * is not serializable and a fuzzy alias could resolve differently later.
+ */
+export interface SpawnParams {
+  model?: string;
+  thinkingLevel?: ThinkingLevel;
+  maxTurns?: number;
+  maxContextLength?: number;
+  isolated?: boolean;
+  inheritContext?: boolean;
+}
+
+/**
  * What survives a record's eviction so `@handle` keeps working. The live record
  * is discarded after ~10 minutes, but the pi session it wrote is still on disk,
  * and this is the little that is needed to find and describe it again.
@@ -144,6 +163,8 @@ export interface AgentTombstone {
   status: AgentRecord["status"];
   lifetimeUsage: LifetimeUsage;
   toolUses: number;
+  /** Parameters the spawning call set, replayed when the conversation reopens. */
+  spawnParams?: SpawnParams;
 }
 
 /**
@@ -255,6 +276,11 @@ export interface AgentRecord {
   isBackground?: boolean;
   /** Resolved spawn params, captured for UI display. Fixed at spawn time. */
   invocation?: AgentInvocation;
+  /**
+   * Caller-supplied spawn parameters, carried from the spawn to the record
+   * entry so a later reopen can replay them instead of today's frontmatter.
+   */
+  spawnParams?: SpawnParams;
   /** Nesting depth: top-level subagent = 1. */
   depth?: number;
   /**

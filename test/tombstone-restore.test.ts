@@ -30,6 +30,12 @@ import { ctx, flush, type Hermetic, hermeticDir, makePi, textOf } from "./helper
 const manager = () => (globalThis as any)[Symbol.for("pi-subagents:manager")];
 const agentIdOf = (result: any) => /Agent ID: (\S+)/.exec(textOf(result))![1];
 
+/** A registry that can resolve the haiku model used by the replay tests. */
+function modelCtx() {
+  const model = { provider: "anthropic", id: "claude-haiku-4-5", name: "Claude Haiku 4.5" };
+  return { model, ctx: ctx({ modelRegistry: { find: vi.fn(() => model), getAvailable: vi.fn(() => [model]) } }) };
+}
+
 let tmp: string;
 const sessionFile = () => join(tmp, "child-session.jsonl");
 
@@ -138,6 +144,29 @@ describe("AgentManager.restoreTombstones", () => {
     expect(mgr.resolveMention("general-purpose")?.kind).toBe("tombstone");
   });
 
+  it("restores the spawn parameters, dropping values it cannot trust", () => {
+    // The entry is a file, not a typed API: an unknown thinking level or a
+    // non-boolean flag must be dropped rather than forwarded into a spawn.
+    mgr = new AgentManager(() => {});
+    mgr.restoreTombstones([recordEntry(recordData({
+      spawnParams: {
+        model: "anthropic/claude-haiku-4-5",
+        thinkingLevel: "ultra",
+        maxTurns: -1,
+        maxContextLength: 50_000,
+        isolated: "yes",
+        inheritContext: false,
+        unknown: 1,
+      },
+    }))]);
+
+    expect(mgr.listTombstones()[0].spawnParams).toEqual({
+      model: "anthropic/claude-haiku-4-5",
+      maxContextLength: 50_000,
+      inheritContext: false,
+    });
+  });
+
   it("ignores records it cannot reopen", () => {
     // A guessed handle would address the wrong conversation, and a missing file
     // leaves nothing to reopen — both are skipped, not restored half-usable.
@@ -220,7 +249,12 @@ describe("session_start rebuild", () => {
    * run is held open until the file is set, so the completion — and with it the
    * record entry under test — sees a real `sessionFile`.
    */
-  async function settleWithSessionFile(pi: any, tools: Map<string, any>): Promise<Record<string, unknown>> {
+  async function settleWithSessionFile(
+    pi: any,
+    tools: Map<string, any>,
+    params: Record<string, unknown> = {},
+    callCtx = ctx(),
+  ): Promise<Record<string, unknown>> {
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const session = fakeSession();
@@ -232,10 +266,10 @@ describe("session_start rebuild", () => {
 
     const result = await tools.get("Agent").execute(
       "tc-spawn",
-      { prompt: "go", description: "find flaky tests", subagent_type: "general-purpose", run_in_background: true },
+      { prompt: "go", description: "find flaky tests", subagent_type: "general-purpose", run_in_background: true, ...params },
       undefined,
       undefined,
-      ctx(),
+      callCtx,
     );
     const record = manager().getRecord(agentIdOf(result));
     record.sessionFile = sessionFile();
@@ -344,6 +378,60 @@ describe("session_start rebuild", () => {
       "general-purpose",
       "keep going",
       expect.objectContaining({ resumeSessionFile: sessionFile() }),
+    );
+  });
+
+  it("writes the caller-supplied spawn parameters into the record entry", async () => {
+    const { pi, tools } = boot();
+    const { model, ctx: c } = modelCtx();
+    const data = await settleWithSessionFile(pi, tools, {
+      model: "haiku", thinking: "high", max_turns: 3, max_context_length: 50_000,
+      isolated: true, inherit_context: true,
+    }, c);
+
+    expect(data.spawnParams).toEqual({
+      model: `${model.provider}/${model.id}`,
+      thinkingLevel: "high",
+      maxTurns: 3,
+      maxContextLength: 50_000,
+      isolated: true,
+      inheritContext: true,
+    });
+  });
+
+  it("replays the persisted spawn parameters after a reload", async () => {
+    // This is the whole point of writing them down: the in-memory record is
+    // gone on reload, and the reopened conversation must still run with the
+    // settings its spawn pinned rather than today's frontmatter.
+    const first = boot();
+    const { model, ctx: c } = modelCtx();
+    const data = await settleWithSessionFile(first.pi, first.tools, {
+      model: "haiku", thinking: "high", max_turns: 3, isolated: true,
+    }, c);
+    const second = await reload();
+
+    await second.lifecycle.get("session_start")?.({}, resumedCtx([recordEntry(data)]));
+    vi.mocked(runAgent).mockClear();
+
+    await second.tools.get("Agent").execute(
+      "tc-resume",
+      { prompt: "keep going", description: "keep going", subagent_type: "general-purpose", resume: data.id },
+      undefined,
+      undefined,
+      c,
+    );
+
+    expect(vi.mocked(runAgent)).toHaveBeenCalledWith(
+      expect.anything(),
+      "general-purpose",
+      "keep going",
+      expect.objectContaining({
+        resumeSessionFile: sessionFile(),
+        model,
+        thinkingLevel: "high",
+        maxTurns: 3,
+        isolated: true,
+      }),
     );
   });
 

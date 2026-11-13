@@ -15,7 +15,7 @@ import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { accumulateEvictedStats } from "./evicted-stats.js";
 import { assignHandle, handleBase } from "./mention.js";
 import { describeModel } from "./model-resolver.js";
-import type { AgentInvocation, AgentRecord, AgentTombstone, IsolationMode, MentionResolution, SubagentType, ThinkingLevel } from "./types.js";
+import type { AgentInvocation, AgentRecord, AgentTombstone, IsolationMode, MentionResolution, SpawnParams, SubagentType, ThinkingLevel } from "./types.js";
 import { addUsage, type LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
 import { cleanupWorktree, createWorktree, isWorktreeIsolationEnabled, pruneWorktrees, } from "./worktree.js";
@@ -78,6 +78,39 @@ function readLifetimeUsage(value: unknown): LifetimeUsage {
   return { input: num("input"), output: num("output"), cacheWrite: num("cacheWrite"), cost: num("cost") };
 }
 
+/** Every level `ThinkingLevel` admits; `"off"` is a display value, not a spawn one. */
+const THINKING_LEVEL_VALUES: ReadonlySet<string> = new Set<ThinkingLevel>([
+  "minimal", "low", "medium", "high", "xhigh", "max",
+]);
+
+/**
+ * Read the replayable spawn parameters off a record entry, or undefined when
+ * there is nothing usable.
+ *
+ * Tolerant like the rest of the entry reader: entries written before this field
+ * existed have none, a hand-edited file can hold anything, and a half-read set
+ * must not pin a field the caller never set. Unknown keys are dropped rather
+ * than forwarded into a spawn.
+ */
+function readSpawnParams(value: unknown): SpawnParams | undefined {
+  if (value === null || typeof value !== "object") return undefined;
+  const source = value as Record<string, unknown>;
+  const params: SpawnParams = {};
+  if (typeof source.model === "string" && source.model.trim() !== "") params.model = source.model.trim();
+  if (typeof source.thinkingLevel === "string" && THINKING_LEVEL_VALUES.has(source.thinkingLevel)) {
+    params.thinkingLevel = source.thinkingLevel as ThinkingLevel;
+  }
+  const num = (key: "maxTurns" | "maxContextLength") => {
+    const n = source[key];
+    if (typeof n === "number" && Number.isFinite(n) && n >= 0) params[key] = n;
+  };
+  num("maxTurns");
+  num("maxContextLength");
+  if (typeof source.isolated === "boolean") params.isolated = source.isolated;
+  if (typeof source.inheritContext === "boolean") params.inheritContext = source.inheritContext;
+  return Object.keys(params).length > 0 ? params : undefined;
+}
+
 /**
  * Read one record entry back into a tombstone, or undefined when it is not
  * something this extension can reopen.
@@ -118,6 +151,7 @@ function tombstoneFromEntry(entry: SessionEntry): AgentTombstone | undefined {
     status: isAgentStatus(status) ? status : "completed",
     lifetimeUsage: readLifetimeUsage(fields.lifetimeUsage),
     toolUses: typeof fields.toolUses === "number" && Number.isFinite(fields.toolUses) ? fields.toolUses : 0,
+    spawnParams: readSpawnParams(fields.spawnParams),
   };
 }
 
@@ -279,6 +313,11 @@ interface SpawnOptions {
   onBeforeWorktreeCleanup?: (worktreePath: string) => Promise<void>;
   /** Resolved invocation snapshot captured for UI display. */
   invocation?: AgentInvocation;
+  /**
+   * Caller-supplied spawn parameters to preserve on the record entry, so a
+   * resume after eviction can replay them over the type's current frontmatter.
+   */
+  spawnParams?: SpawnParams;
   /** Parent abort signal — when aborted, the subagent is also stopped. */
   signal?: AbortSignal;
   /**
@@ -511,6 +550,7 @@ export class AgentManager {
       // payload compatibility and for UI consumers that inspect it.
       isBackground: true,
       invocation: options.invocation,
+      spawnParams: options.spawnParams,
       depth: options.depth ?? 1,
       parentAgentId: options.parentAgentId,
       workflowId: options.workflowId,
@@ -1457,6 +1497,7 @@ export class AgentManager {
       status: record.status,
       lifetimeUsage: { ...record.lifetimeUsage },
       toolUses: record.toolUses,
+      spawnParams: record.spawnParams,
     });
     // Bound the memory a long session can accumulate. Oldest first, since the
     // agent someone still wants to reach is the one they used most recently.

@@ -260,6 +260,17 @@ export class SubagentScheduler {
         isolated: job.isolated,
         thinkingLevel: job.thinking,
         isolation: job.isolation,
+        // The job's own parameters, preserved so a later `@handle` reopen of a
+        // fired run replays them instead of the type's current frontmatter.
+        spawnParams: {
+          ...(job.model && resolvedModel ? { model: `${resolvedModel.provider}/${resolvedModel.id}` } : {}),
+          ...(job.thinking ? { thinkingLevel: job.thinking } : {}),
+          ...(normalizeMaxTurns(job.max_turns) !== undefined ? { maxTurns: normalizeMaxTurns(job.max_turns) } : {}),
+          ...(normalizeMaxContextLength(job.max_context_length) !== undefined
+            ? { maxContextLength: normalizeMaxContextLength(job.max_context_length) }
+            : {}),
+          ...(typeof job.isolated === "boolean" ? { isolated: job.isolated } : {}),
+        },
         // A scheduled run has no tool call to build this, so without it the
         // conversation viewer shows nothing about how the job was configured.
         // The model is left out on purpose: agent-manager fills in the effective

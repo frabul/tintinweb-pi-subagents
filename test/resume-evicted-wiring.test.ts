@@ -48,6 +48,12 @@ function boot() {
 const manager = () => (globalThis as any)[Symbol.for("pi-subagents:manager")];
 const agentIdOf = (result: any) => /Agent ID: (\S+)/.exec(textOf(result))![1];
 
+/** A registry that can resolve the haiku model used by the replay tests. */
+function modelCtx() {
+  const model = { provider: "anthropic", id: "claude-haiku-4-5", name: "Claude Haiku 4.5" };
+  return { model, ctx: ctx({ modelRegistry: { find: vi.fn(() => model), getAvailable: vi.fn(() => [model]) } }) };
+}
+
 async function spawnSettled(tools: Map<string, any>, type = "general-purpose"): Promise<string> {
   const r = await tools.get("Agent").execute(
     "tc-spawn",
@@ -341,6 +347,93 @@ describe("Agent tool — resume an evicted agent", () => {
       "scout",
       "keep going",
       expect.objectContaining({ resumeSessionFile: sessionPath() }),
+    );
+  });
+
+  it("replays the parameters the original spawn set when the resume call sets none", async () => {
+    // An evicted agent is reopened by a fresh spawn, so anything the original
+    // call pinned is gone unless it was persisted with the record. Replaying it
+    // is what makes `@handle` continue the same configuration rather than
+    // today's frontmatter.
+    const { tools } = boot();
+    const { model, ctx: c } = modelCtx();
+    const spawned = await tools.get("Agent").execute(
+      "tc-spawn",
+      {
+        prompt: "go", description: "find flaky tests", subagent_type: "general-purpose",
+        model: "haiku", thinking: "high", max_turns: 3, max_context_length: 50_000,
+        isolated: true, inherit_context: true,
+      },
+      undefined, undefined, c,
+    );
+    const id = agentIdOf(spawned);
+    await flush();
+    await evict(id);
+    expect(manager().getRecord(id)).toBeUndefined();
+
+    vi.mocked(runAgent).mockClear();
+    await tools.get("Agent").execute(
+      "tc-resume",
+      { prompt: "keep going", description: "keep going", subagent_type: "general-purpose", resume: id },
+      undefined, undefined, c,
+    );
+
+    expect(vi.mocked(runAgent)).toHaveBeenCalledWith(
+      expect.anything(),
+      "general-purpose",
+      "keep going",
+      expect.objectContaining({
+        resumeSessionFile: sessionPath(),
+        model,
+        thinkingLevel: "high",
+        maxTurns: 3,
+        maxContextLength: 50_000,
+        isolated: true,
+        inheritContext: true,
+      }),
+    );
+  });
+
+  it("lets an explicit resume parameter override the one the spawn remembers", async () => {
+    const { tools } = boot();
+    const { model: haiku, ctx: c } = modelCtx();
+    const opus = { provider: "anthropic", id: "claude-opus-4-5", name: "Claude Opus 4.5" };
+    c.modelRegistry.getAvailable = vi.fn(() => [haiku, opus]);
+    c.modelRegistry.find = vi.fn((_p: string, id: string) => (id === opus.id ? opus : haiku));
+
+    const spawned = await tools.get("Agent").execute(
+      "tc-spawn",
+      {
+        prompt: "go", description: "find flaky tests", subagent_type: "general-purpose",
+        model: "haiku", thinking: "high", max_turns: 3, isolated: true,
+      },
+      undefined, undefined, c,
+    );
+    const id = agentIdOf(spawned);
+    await flush();
+    await evict(id);
+
+    vi.mocked(runAgent).mockClear();
+    await tools.get("Agent").execute(
+      "tc-resume",
+      {
+        prompt: "keep going", description: "keep going", subagent_type: "general-purpose", resume: id,
+        model: "anthropic/claude-opus-4-5", thinking: "low", max_turns: 7, isolated: false,
+      },
+      undefined, undefined, c,
+    );
+
+    expect(vi.mocked(runAgent)).toHaveBeenCalledWith(
+      expect.anything(),
+      "general-purpose",
+      "keep going",
+      expect.objectContaining({
+        resumeSessionFile: sessionPath(),
+        model: opus,
+        thinkingLevel: "low",
+        maxTurns: 7,
+        isolated: false,
+      }),
     );
   });
 });

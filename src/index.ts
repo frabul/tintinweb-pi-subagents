@@ -38,7 +38,7 @@ import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import { applyAndEmitLoaded, loadSettings, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
 import { getStatusNote, partialOutputSuffix } from "./status-note.js";
-import { type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type AgentTombstone, type JoinMode, type NotificationDetails, type SubagentType, type ThinkingLevel, type ViewerMarkdownMode, type WidgetMode } from "./types.js";
+import { type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type AgentTombstone, type JoinMode, type NotificationDetails, type SpawnParams, type SubagentType, type ThinkingLevel, type ViewerMarkdownMode, type WidgetMode } from "./types.js";
 import { createMentionProvider, mentionRoster, type TypeInfo } from "./ui/agent-mention.js";
 import {
   type AgentActivity,
@@ -644,6 +644,9 @@ export default function (pi: ExtensionAPI) {
       // Restored tombstones are rendered by `/agents → History`; without these a
       // resumed session would report every remembered agent as "0 token".
       toolUses: record.toolUses, lifetimeUsage: { ...record.lifetimeUsage },
+      // What the spawn call pinned, so reopening the conversation runs on the
+      // same settings instead of whatever the type's frontmatter says then.
+      ...(record.spawnParams ? { spawnParams: record.spawnParams } : {}),
     });
 
     // Skip notification if result was already consumed via get_subagent_result
@@ -806,10 +809,11 @@ export default function (pi: ExtensionAPI) {
    * re-tombstone under the substitute, so the name would never come back.
    *
    * `overrides` carries the CALLER's own explicit parameters, not the values
-   * resolved against the type the schema made it repeat. runAgent fills every
-   * field left undefined here from the type it just re-resolved, so passing the
-   * caller's settings alone is what keeps the usual precedence — caller wins,
-   * the resumed agent's frontmatter fills the rest — on this path too.
+   * resolved against the type the schema made it repeat. They win over the
+   * parameters the original spawn pinned (persisted with the tombstone), which
+   * in turn win over the type it just re-resolved — so the usual precedence,
+   * caller > this conversation's own settings > frontmatter, holds on this path
+   * too.
    */
   const resumeTombstone = (
     ctxRef: ExtensionContext,
@@ -820,6 +824,8 @@ export default function (pi: ExtensionAPI) {
       thinkingLevel?: ThinkingLevel;
       maxTurns?: number;
       maxContextLength?: number;
+      isolated?: boolean;
+      inheritContext?: boolean;
     } = {},
   ): { kind: "resumed"; id: string } | { kind: "missing" } | { kind: "unavailable" } => {
     // Checked here rather than left to SessionManager.open: that runs inside
@@ -838,6 +844,41 @@ export default function (pi: ExtensionAPI) {
     reloadCustomAgents();
     const dispatch = resolveSpawnType(entry.type);
     if (!dispatch.ok || dispatch.fellBackFrom !== undefined) return { kind: "unavailable" };
+    // Precedence on a reopen: this call's explicit values, then what the
+    // spawning call itself pinned (persisted in the record entry), then the
+    // type's current frontmatter via runAgent's `option ?? frontmatter`. The
+    // middle rung is the point of storing them — an evicted agent used to fall
+    // straight through to frontmatter and silently lose the model, thinking
+    // level and turn caps the original call had chosen.
+    const stored = entry.spawnParams;
+    let replayModel = overrides.model;
+    if (!replayModel && stored?.model) {
+      const resolved = resolveModel(stored.model, ctxRef.modelRegistry);
+      if (typeof resolved === "string") {
+        // The model the spawn used is gone from the registry. Falling back to
+        // the type's default beats making a reopen with a perfectly good
+        // session file fail; say so rather than changing the model silently.
+        if (ctxRef.hasUI) {
+          ctxRef.ui.notify(
+            `Could not restore the resumed agent's model (${stored.model}); using the agent's current default.`,
+            "warning",
+          );
+        }
+      } else {
+        const verdict = checkModelScope({
+          model: resolved,
+          cwd: ctxRef.cwd,
+          modelRegistry: ctxRef.modelRegistry,
+          // The value was caller-supplied at spawn; if the allowlist narrowed
+          // since, honour it now instead of resurrecting a disallowed model.
+          callerSupplied: true,
+          agentLabel: getDisplayName(entry.type),
+          modelInput: stored.model,
+        });
+        if (verdict.kind === "ok") replayModel = resolved;
+        else if (ctxRef.hasUI) ctxRef.ui.notify(verdict.message, "warning");
+      }
+    }
     // spawnResolved, not spawnTopLevel: the latter strips `resumeSessionFile`
     // and `reclaim` as untrusted. This path is the exception — both come from a
     // tombstone this extension wrote.
@@ -846,10 +887,12 @@ export default function (pi: ExtensionAPI) {
       reclaim: { handle: entry.handle, alias: entry.alias },
       resumeSessionFile: entry.sessionFile,
       isBackground: true,
-      // Undefined for a `@handle` resume (no tool call, so nothing to override)
-      // and spread rather than assigned so an omitted field stays absent for
-      // runAgent's frontmatter fallback.
-      ...overrides,
+      model: replayModel,
+      thinkingLevel: overrides.thinkingLevel ?? stored?.thinkingLevel,
+      maxTurns: overrides.maxTurns ?? stored?.maxTurns,
+      maxContextLength: overrides.maxContextLength ?? stored?.maxContextLength,
+      isolated: overrides.isolated ?? stored?.isolated,
+      inheritContext: overrides.inheritContext ?? stored?.inheritContext,
     });
     return { kind: "resumed", id };
   };
@@ -1067,7 +1110,11 @@ export default function (pi: ExtensionAPI) {
         const config = getAgentConfig(record.type);
         const resumedRecord = await startBackgroundResume(ctx, record, mention.message, {
           outputTranscript: config?.outputTranscript ?? getOutputTranscriptDefault(),
-          maxTurns: normalizeMaxTurns(config?.maxTurns ?? getDefaultMaxTurns()),
+          // The turn cap this agent was spawned with outranks today's
+          // frontmatter, or a mention-resume would silently lift the caller's
+          // original limit.
+          maxTurns: record.spawnParams?.maxTurns
+            ?? normalizeMaxTurns(config?.maxTurns ?? getDefaultMaxTurns()),
         });
         ctx.ui.notify(
           resumedRecord ? `Resuming ${target}` : `Could not resume ${target} — it is still running.`,
@@ -1970,6 +2017,19 @@ Notes:
         runInBackground: true,
         isolation,
       };
+      // What THIS call pinned, for a later reopen. Frontmatter-derived values
+      // are deliberately left out: a resumed conversation keeps following the
+      // type's CURRENT definition except where the caller was explicit.
+      const spawnParams: SpawnParams = {
+        ...(resolvedConfig.modelFromParams && model ? { model: `${model.provider}/${model.id}` } : {}),
+        ...(params.thinking?.trim() ? { thinkingLevel: params.thinking.trim() as ThinkingLevel } : {}),
+        ...(normalizeMaxTurns(params.max_turns) !== undefined ? { maxTurns: normalizeMaxTurns(params.max_turns) } : {}),
+        ...(normalizeMaxContextLength(params.max_context_length) !== undefined
+          ? { maxContextLength: normalizeMaxContextLength(params.max_context_length) }
+          : {}),
+        ...(typeof params.isolated === "boolean" ? { isolated: params.isolated } : {}),
+        ...(typeof params.inherit_context === "boolean" ? { inheritContext: params.inherit_context } : {}),
+      };
       // Tool-result render shows the mode label too; viewer's header already does.
       const modeLabel = getPromptModeLabel(subagentType);
       const { tags: invocationTags } = buildInvocationTags(agentInvocation);
@@ -2086,13 +2146,12 @@ Notes:
           }
         }
         if (!existing && evicted) {
-          // Only what this call EXPLICITLY set is forwarded. The resumed agent's
-          // own frontmatter fills the rest, which is why the model/thinking
-          // resolved against `subagent_type` are not passed: that type is
-          // required by the schema but ignored for a resume, so its frontmatter
-          // must not size a conversation it never ran. `params` is the caller's
-          // input, and runAgent applies `option ?? frontmatter` to each field,
-          // so an omitted one falls back to the type actually reopened.
+          // Only what this call EXPLICITLY set is forwarded here. The
+          // parameters the spawning call pinned fill the rest, and the type's
+          // current frontmatter only what neither set — which is why the
+          // model/thinking resolved against `subagent_type` are not passed:
+          // that type is required by the schema but ignored for a resume, so
+          // its frontmatter must not size a conversation it never ran.
           // No `.output` transcript either: a new record id would open a new
           // file that the prior run's turns are not in; that is
           // mention-resume's behaviour too, and the result omits the path.
@@ -2103,6 +2162,10 @@ Notes:
             thinkingLevel: (params.thinking?.trim() || undefined) as ThinkingLevel | undefined,
             maxTurns: params.max_turns,
             maxContextLength: params.max_context_length,
+            // Same rule as every other parameter here: only what this call sets
+            // overrides the spawn the tombstone remembers.
+            isolated: typeof params.isolated === "boolean" ? params.isolated : undefined,
+            inheritContext: typeof params.inherit_context === "boolean" ? params.inherit_context : undefined,
           });
           if (resumed.kind === "missing") {
             return textResult(
@@ -2177,7 +2240,9 @@ Notes:
         }
         const record = await startBackgroundResume(ctx, existing, params.prompt, {
           outputTranscript,
-          maxTurns: effectiveMaxTurns,
+          maxTurns: normalizeMaxTurns(params.max_turns)
+            ?? existing.spawnParams?.maxTurns
+            ?? effectiveMaxTurns,
           toolCallId,
         });
         if (!record) {
@@ -2227,6 +2292,7 @@ Notes:
           isBackground: true,
           isolation,
           invocation: agentInvocation,
+          spawnParams,
           rootSessionId: ctx.sessionManager.getSessionId(),
           ...bgCallbacks,
         });
