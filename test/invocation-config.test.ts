@@ -159,6 +159,45 @@ describe("resolveAgentInvocationConfig", () => {
     expect(resolved.inheritContext).toBe(false);
   });
 
+  // `null` reaches the resolver from every caller that can serialize an unset
+  // field — the Agent tool's nullable params, legacy RPC payloads. It means the
+  // same thing a blank string does: not given.
+  it("treats null params as omitted", () => {
+    const resolved = resolveAgentInvocationConfig(
+      makeConfig({ model: "provider/config-model", thinking: "high", maxTurns: 42, maxContextLength: 250_000, isolated: true }),
+      { model: null, thinking: null, max_turns: null, max_context_length: null, isolated: null, inherit_context: null },
+    );
+
+    expect(resolved.modelInput).toBe("provider/config-model");
+    expect(resolved.modelFromParams).toBe(false);
+    expect(resolved.thinking).toBe("high");
+    expect(resolved.maxTurns).toBe(42);
+    expect(resolved.maxContextLength).toBe(250_000);
+    expect(resolved.isolated).toBe(true);
+    expect(resolved.inheritContext).toBe(false);
+  });
+
+  // `0` is "unbounded" downstream, which is what an omitted cap already means.
+  // Letting it win the `??` made a caller's 0 silently erase a frontmatter cap.
+  it("discards a zero turn or context cap so the frontmatter still applies", () => {
+    const resolved = resolveAgentInvocationConfig(
+      makeConfig({ maxTurns: 42, maxContextLength: 250_000 }),
+      { max_turns: 0, max_context_length: 0 },
+    );
+
+    expect(resolved.maxTurns).toBe(42);
+    expect(resolved.maxContextLength).toBe(250_000);
+  });
+
+  it("leaves a zero cap unset when the frontmatter has none either", () => {
+    const resolved = resolveAgentInvocationConfig(makeConfig(), { max_turns: 0, max_context_length: 0 });
+
+    // The project default applies at spawn time, exactly as if the caller had
+    // omitted the parameter.
+    expect(resolved.maxTurns).toBeUndefined();
+    expect(resolved.maxContextLength).toBeUndefined();
+  });
+
   it("defaults execution to background when neither config nor params set it", () => {
     const resolved = resolveAgentInvocationConfig(
       makeConfig({

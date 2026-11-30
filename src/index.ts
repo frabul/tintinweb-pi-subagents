@@ -1817,13 +1817,14 @@ Notes:
       lines.push(detail("model", resolvedModel));
       lines.push(detail("thinking", resolvedThinking));
       // The remaining parameters are shown only when the caller actually passed
-      // them (blank strings count as omitted, matching resolveAgentInvocationConfig).
-      if (args.max_turns !== undefined) lines.push(detail("max_turns", args.max_turns));
-      if (args.max_context_length !== undefined) lines.push(detail("max_context_length", args.max_context_length));
+      // them (blank strings and nulls count as omitted, matching
+      // resolveAgentInvocationConfig).
+      if (args.max_turns != null) lines.push(detail("max_turns", args.max_turns));
+      if (args.max_context_length != null) lines.push(detail("max_context_length", args.max_context_length));
       const resume = args.resume?.trim();
       if (resume) lines.push(detail("resume", resume));
-      if (args.isolated !== undefined) lines.push(detail("isolated", args.isolated));
-      if (args.inherit_context !== undefined) lines.push(detail("inherit_context", args.inherit_context));
+      if (args.isolated != null) lines.push(detail("isolated", args.isolated));
+      if (args.inherit_context != null) lines.push(detail("inherit_context", args.inherit_context));
       const schedule = typeof args.schedule === "string" ? args.schedule.trim() : undefined;
       if (schedule) lines.push(detail("schedule", schedule));
       return new Text(lines.join("\n"), 0, 0);
@@ -2182,8 +2183,8 @@ Notes:
             // Normalized like invoke-config does: an LLM's blank string is an
             // omission, not a request for the session's default level.
             thinkingLevel: (params.thinking?.trim() || undefined) as ThinkingLevel | undefined,
-            maxTurns: params.max_turns,
-            maxContextLength: params.max_context_length,
+            maxTurns: normalizeMaxTurns(params.max_turns),
+            maxContextLength: normalizeMaxContextLength(params.max_context_length),
             // Same rule as every other parameter here: only what this call sets
             // overrides the spawn the tombstone remembers.
             isolated: typeof params.isolated === "boolean" ? params.isolated : undefined,

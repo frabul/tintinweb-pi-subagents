@@ -91,17 +91,17 @@ describe("Agent tool → persisted scheduled job", () => {
     }
   });
 
-  it("persists the normalized turn limit, not the raw parameter", async () => {
-    // max_turns goes through normalizeMaxTurns and the agent-config/default
-    // fallback chain before it is stored. Persisting the raw param instead
-    // would give the scheduled run a different limit from an identical
-    // immediate run — and only at fire time.
+  it("discards a zero turn limit and falls back to the default", async () => {
+    // `0` is "unbounded", which is what an omitted cap means — so it must not
+    // shadow the frontmatter or the configured default. Persisting the raw
+    // param instead would give the scheduled run a different limit from an
+    // identical immediate run — and only at fire time.
     const { job, restore } = await scheduleAndReadBack({
       subagent_type: "general-purpose",
-      max_turns: 0, // 0 means "unlimited", not "zero turns"
+      max_turns: 0,
     });
     try {
-      expect(job.max_turns).toBe(normalizeMaxTurns(0));
+      expect(job.max_turns).toBe(normalizeMaxTurns(getDefaultMaxTurns()));
     } finally {
       restore();
     }
@@ -116,16 +116,16 @@ describe("Agent tool → persisted scheduled job", () => {
     }
   });
 
-  it("persists the normalized context limit, not the raw parameter", async () => {
-    // Same normalization contract as max_turns: max_context_length goes
-    // through normalizeMaxContextLength before it is stored, so `0` means
-    // "unlimited" rather than persisting "0 tokens" for the scheduled run.
+  it("discards a zero context limit and falls back to the default", async () => {
+    // Same normalization contract as max_turns: `0` means "unbounded", so it is
+    // discarded rather than persisted as either "0 tokens" or a cap that would
+    // shadow the frontmatter at fire time.
     const { job, restore } = await scheduleAndReadBack({
       subagent_type: "general-purpose",
-      max_context_length: 0, // 0 means "unlimited", not "zero tokens"
+      max_context_length: 0,
     });
     try {
-      expect(job.max_context_length).toBe(normalizeMaxContextLength(0));
+      expect(job.max_context_length).toBe(normalizeMaxContextLength(getDefaultMaxContextLength()));
     } finally {
       restore();
     }

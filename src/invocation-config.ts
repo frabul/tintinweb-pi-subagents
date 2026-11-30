@@ -1,13 +1,13 @@
 import type { AgentConfig, IsolationMode, JoinMode, ThinkingLevel } from "./types.js";
 
 interface AgentInvocationParams {
-  model?: string;
-  thinking?: string;
-  max_turns?: number;
-  max_context_length?: number;
-  run_in_background?: boolean;
-  inherit_context?: boolean;
-  isolated?: boolean;
+  model?: string | null;
+  thinking?: string | null;
+  max_turns?: number | null;
+  max_context_length?: number | null;
+  run_in_background?: boolean | null;
+  inherit_context?: boolean | null;
+  isolated?: boolean | null;
 }
 
 interface ResolveOptions {
@@ -25,6 +25,11 @@ interface ResolveOptions {
    * may continue to pass this field but it no longer changes the result.
    */
   defaultRunInBackground?: boolean;
+}
+
+function discardZeroCap(n: number | null | undefined): number | undefined {
+  if (n == null || n === 0) return undefined;
+  return Math.max(1, n);
 }
 
 export function resolveAgentInvocationConfig(
@@ -47,6 +52,13 @@ export function resolveAgentInvocationConfig(
   // make a blank model look like an explicit override and skip frontmatter.
   const rawModel = params.model?.trim() || undefined;
   const rawThinking = params.thinking?.trim() || undefined;
+  // `0` means "unbounded" everywhere downstream, which is exactly what an absent
+  // cap means — so it must fall through to the frontmatter rather than shadow it.
+  // Normalizing here rather than at each use site keeps the precedence in one
+  // place. Mirrors normalizeMaxTurns/normalizeMaxContextLength in agent-runner,
+  // which cannot be imported: agent-runner → nested-tools → this module.
+  const rawMaxTurns = discardZeroCap(params.max_turns);
+  const rawMaxContextLength = discardZeroCap(params.max_context_length);
   // `inherit_context` is boolean in the current schema. Keep unvalidated
   // compatibility callers from turning a blank string into a truthy setting.
   const rawInheritContext = typeof params.inherit_context === "boolean"
@@ -70,10 +82,10 @@ export function resolveAgentInvocationConfig(
     modelInput: rawModel ?? agentConfig?.model,
     modelFromParams: rawModel != null,
     thinking: (rawThinking ?? agentConfig?.thinking) as ThinkingLevel | undefined,
-    maxTurns: params.max_turns ?? agentConfig?.maxTurns,
+    maxTurns: rawMaxTurns ?? agentConfig?.maxTurns,
     // Caller parameter first, then the agent file's frontmatter, mirroring
     // max_turns — the project default applies later when neither is set.
-    maxContextLength: params.max_context_length ?? agentConfig?.maxContextLength,
+    maxContextLength: rawMaxContextLength ?? agentConfig?.maxContextLength,
     inheritContext: rawInheritContext ?? agentConfig?.inheritContext ?? false,
     // Retain the resolved field for invocation snapshots and older callers,
     // but never allow configuration or legacy options to select inline work.

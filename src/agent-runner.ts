@@ -313,7 +313,7 @@ export function installExtensionToolScope(
 let defaultMaxTurns: number | undefined;
 
 /** Normalize max turns. undefined or 0 = unlimited, otherwise minimum 1. */
-export function normalizeMaxTurns(n: number | undefined): number | undefined {
+export function normalizeMaxTurns(n: number | null | undefined): number | undefined {
   if (n == null || n === 0) return undefined;
   return Math.max(1, n);
 }
@@ -362,7 +362,7 @@ export function setGraceTurns(n: number): void { graceTurns = Math.max(1, n); }
 let defaultMaxContextLength: number | undefined = 125_000;
 
 /** Normalize a context length limit. undefined or 0 = unlimited, otherwise minimum 1. */
-export function normalizeMaxContextLength(n: number | undefined): number | undefined {
+export function normalizeMaxContextLength(n: number | null | undefined): number | undefined {
   if (n == null || n === 0) return undefined;
   return Math.max(1, n);
 }
