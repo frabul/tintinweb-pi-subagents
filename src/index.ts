@@ -1627,6 +1627,7 @@ Launch an autonomous sub-agent for complex, multi-step tasks.
 Before using this tool you MUST call \`agent_info('list')\` to get available agents.
 Notes:
 - Optional parameters override the selected agent type's defaults. Omit, null or blank them when no override is intended.
+- Override optional parameters only when the user explicitly requested it. Do not override defaults on your own.
 - Agents always run in the background: send multiple Agent calls in one message for parallel work
 - You are notified as each agent completes, so **do not poll or sleep waiting for them**, continue with other work if any or just pause and wait for notification or user input.
 - **NEVER POLL OR SLEEP**.
@@ -1935,6 +1936,18 @@ Notes:
       reloadCustomAgents();
 
       const rawType = params.subagent_type as SubagentType;
+      // Optional parameters are normalized once, here, so every branch below
+      // tests the same value: a blank string and a null both mean "not given"
+      // (pi coerces `null` to "null" for a required string, so only blankness is
+      // observable here).
+      const resumeRef = params.resume?.trim() || undefined;
+      const scheduleSpec = typeof params.schedule === "string" ? params.schedule.trim() || undefined : undefined;
+      // `name` is required by the schema, but a blank one is not rejected by it.
+      // Trimmed, the empty string means "no alias": spawning on the raw value
+      // would mint a handle out of nothing — `handleBase("")` falls back to
+      // "agent", so two such calls become `agent` and `agent-2` with nothing to
+      // tell them apart.
+      const agentName = params.name?.trim() ?? "";
       // Single decision point for dispatch (#183): unknown, disabled and
       // case-ambiguous types are refused here, BEFORE anything spawns, so a
       // background or scheduled call can't start running the wrong agent while
@@ -1945,7 +1958,7 @@ Notes:
       // but the parameter is required by the schema — so gating it here would
       // make a live agent unresumable the moment its type is deleted, disabled,
       // or gains a case-clashing sibling. Only a real spawn is gated.
-      if (!dispatch.ok && !params.resume) return textResult(dispatch.message);
+      if (!dispatch.ok && !resumeRef) return textResult(dispatch.message);
       const subagentType = dispatch.ok ? dispatch.type : rawType;
       // What the caller actually asked for, named once: `fellBackFrom` is "" for
       // a blank request, so reading it inline invites the `??`-vs-`||` slip that
@@ -2100,11 +2113,11 @@ Notes:
       };
 
       // ---- Schedule: register a job, don't spawn now ----
-      if (params.schedule) {
+      if (scheduleSpec) {
         if (!isSchedulingEnabled()) {
           return textResult("Scheduling is disabled in this project. Enable via /agents → Settings → Scheduling.");
         }
-        if (params.resume) {
+        if (resumeRef) {
           return textResult("Cannot combine `schedule` with `resume` — schedules create fresh agents.");
         }
         if (params.inherit_context) {
@@ -2117,7 +2130,7 @@ Notes:
           const job = scheduler.addJob({
             name: params.description as string,
             description: params.description as string,
-            schedule: params.schedule as string,
+            schedule: scheduleSpec,
             // The caller's own name, not the substitute — the scheduler re-resolves
             // at fire time, and the original is what a user edits.
             subagent_type: requestedType,
@@ -2145,8 +2158,8 @@ Notes:
 
       // Resume existing agent. Resumes are detached like fresh spawns and notify
       // the parent when the resumed turn completes.
-      if (params.resume) {
-        const ref = params.resume;
+      if (resumeRef) {
+        const ref = resumeRef;
         // An id OR a handle, like every other argument that names a subagent —
         // the model should not have to know which spelling it is holding.
         let existing = resolveAgentRef(ref);
@@ -2257,7 +2270,7 @@ Notes:
         // "running", so a second resume is refused until this one finishes.
         if (existing.status === "running" || existing.status === "queued") {
           return textResult(
-            `Agent "${params.resume}" is still ${existing.status} — it can only be resumed once its current run finishes.\n` +
+            `Agent "${ref}" is still ${existing.status} — it can only be resumed once its current run finishes.\n` +
             "Use steer_subagent to send it a message mid-run, or check its completion notification.",
           );
         }
@@ -2269,7 +2282,7 @@ Notes:
           toolCallId,
         });
         if (!record) {
-          return textResult(`Failed to resume agent "${params.resume}".`);
+          return textResult(`Failed to resume agent "${ref}".`);
         }
         const isQueued = record.status === "queued";
         return textResult(
@@ -2305,7 +2318,7 @@ Notes:
         // reads to the model as a subagent that ran and reported this (#179).
         id = manager.spawn(pi, ctx, subagentType, params.prompt, {
           description: params.description,
-          name: params.name as string | undefined,
+          name: agentName || undefined,
           model,
           maxTurns: effectiveMaxTurns,
           maxContextLength: effectiveMaxContextLength,
