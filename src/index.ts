@@ -1626,7 +1626,7 @@ export default function (pi: ExtensionAPI) {
 Launch an autonomous sub-agent for complex, multi-step tasks.
 Before using this tool you MUST call \`agent_info('list')\` to get available agents.
 Notes:
-- Optional parameters override the selected agent type's defaults. Omit or blank them when no override is intended.
+- Optional parameters override the selected agent type's defaults. Omit, null or blank them when no override is intended.
 - Agents always run in the background: send multiple Agent calls in one message for parallel work
 - You are notified as each agent completes, so **do not poll or sleep waiting for them**, continue with other work if any or just pause and wait for notification or user input.
 - **NEVER POLL OR SLEEP**.
@@ -1697,6 +1697,7 @@ Notes:
       "Get an agent's full result with get_subagent_result (its ID or handle) — it reports the agent's status and full result; the completion notification carries only a preview. Do not use it to poll — you will be notified when the agent completes",
       "Use `resume` to continue the conversation with an agent that has terminated — or one that was already cleaned up, whose session is reopened from disk when it was persisted. A new (non-resume) Agent call starts a fresh agent with no memory of prior runs — the prompt must be self-contained",
       "Use `steer_subagent` to message a running agent. It can be used to provide additional instructions or steer it in mid-run.",
+      "[agent tool] Do not provide ovverides to frontmatter paramters (those mapped as optional and nullable) unless the user explicitly requested it."
     ],
     parameters: Type.Object({
       prompt: Type.String({
@@ -1705,52 +1706,73 @@ Notes:
       description: Type.String({
         description: "A short (3-5 word) description of the task (shown in UI).",
       }),
-      name: Type.Optional(
-        Type.String({
-          description:
-            'Optional memorable name for this agent, e.g. "auth-audit", so it can be addressed as `@name` at the prompt and by steer_subagent / get_subagent_result. Letters, digits, `_` and `-`.',
-        }),
-      ),
+      name: Type.String({
+        description:
+          'Optional memorable name for this agent, e.g. "auth-audit", so it can be addressed as `@name` at the prompt and by steer_subagent / get_subagent_result. Letters, digits, `_` and `-`.',
+      }),
       subagent_type: Type.String({
         description: `The type of specialized agent to use. Available types: ${getAvailableTypes().join(", ")}. Custom agents from .pi/agents/*.md (project) or ${getAgentDir()}/agents/*.md (global) are also available.`,
       }),
       model: Type.Optional(
-        Type.String({
-          description:
-            'Optional model override. Accepts "provider/modelId" or fuzzy name (e.g. "haiku", "sonnet").',
-        }),
+        Type.Union([
+          Type.String({
+            description:
+              'Optional model override. Accepts "provider/modelId" or fuzzy name (e.g. "haiku", "sonnet").',
+          }),
+          Type.Null(),
+        ]),
       ),
       thinking: Type.Optional(
-        Type.String({
-          description: `Thinking level: ${THINKING_LEVELS.join(", ")}.`,
-        }),
+        Type.Union([
+          Type.String({
+            description: `Thinking level: ${THINKING_LEVELS.join(", ")}.`,
+          }),
+          Type.Null(),
+        ]),
       ),
       max_turns: Type.Optional(
-        Type.Number({
-          description: "Maximum number of agentic turns before stopping.",
-          minimum: 1,
-        }),
+        Type.Union([
+          Type.Number({
+            description: "Maximum number of agentic turns before stopping.",
+            minimum: 1,
+          }),
+          Type.Null(),
+        ]),
       ),
       max_context_length: Type.Optional(
-        Type.Number({
-          description: "Maximum estimated context tokens before wrapping up (measured at turn boundaries).",
-          minimum: 1,
-        }),
+        Type.Union([
+          Type.Number({
+            description:
+              "Maximum estimated context tokens before wrapping up (measured at turn boundaries).",
+            minimum: 1,
+          }),
+          Type.Null(),
+        ]),
       ),
       resume: Type.Optional(
-        Type.String({
-          description: "Optional agent ID or handle to resume from. Continues from previous context and notifies you on completion. An agent can only be resumed once its current run has finished — use steer_subagent to reach one mid-run. A cleaned-up agent is reopened from its persisted session when one was kept (rememberAgents).",
-        }),
+        Type.Union([
+          Type.String({
+            description:
+              "Optional agent ID or handle to resume from. Continues from previous context and notifies you on completion. An agent can only be resumed once its current run has finished — use steer_subagent to reach one mid-run. A cleaned-up agent is reopened from its persisted session when one was kept (rememberAgents).",
+          }),
+          Type.Null(),
+        ]),
       ),
       isolated: Type.Optional(
-        Type.Boolean({
-          description: "If true, agent gets no extension/MCP tools — only built-in tools.",
-        }),
+        Type.Union([
+          Type.Boolean({
+            description: "If true, agent gets no extension/MCP tools — only built-in tools.",
+          }),
+          Type.Null(),
+        ]),
       ),
       inherit_context: Type.Optional(
-        Type.Boolean({
-          description: "If true, fork parent conversation into the agent.",
-        }),
+        Type.Union([
+          Type.Boolean({
+            description: "If true, fork parent conversation into the agent.",
+          }),
+          Type.Null(),
+        ]),
       ),
       ...scheduleParam,
     }),

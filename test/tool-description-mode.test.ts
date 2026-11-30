@@ -167,9 +167,13 @@ describe("toolDescriptionMode", () => {
   it("every exposed strategy param carries a real description of its own", () => {
     const props = setup().get("Agent").parameters?.properties ?? {};
     expect(props.run_in_background).toBeUndefined();
+    // Nullable params are `anyOf: [<typed branch>, {type: "null"}]`, so the
+    // description sits on the typed branch rather than on the property itself.
+    const described = (prop: any): string =>
+      prop?.description ?? prop?.anyOf?.find((branch: any) => branch.description)?.description ?? "";
     for (const name of ["model", "thinking", "inherit_context"]) {
       // Long enough to be an explanation the model can act on, not a bare label.
-      expect(props[name]?.description?.length ?? 0).toBeGreaterThan(40);
+      expect(described(props[name]).length).toBeGreaterThan(40);
     }
   });
 
